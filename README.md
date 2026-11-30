@@ -276,7 +276,7 @@ Python · PyQt6 · OpenCV · NumPy · Pillow · mss · httpx · Win32 API (`ctyp
 
 ---
 
-## Roadmap
+## To do
 
 - [ ] Multi-scale template matching for resized windows
 - [ ] Per-rule enable/disable and priority in the UI
