@@ -10,7 +10,7 @@ Records what you do, learns *which buttons mattered*, and keeps clicking them in
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)
 ![UI](https://img.shields.io/badge/UI-PyQt6-41CD52)
 ![Vision](https://img.shields.io/badge/vision-Gemma%204%20via%20llama.cpp-orange)
-![Runs](https://img.shields.io/badge/inference-100%25%20local-success)
+![Runs](https://img.shields.io/badge/CUDA-12.4-success)
 
 <img src="assets/UI.png" alt="Background Task Automator main window with the floating HUD" width="860"/>
 
