@@ -267,8 +267,6 @@ BgTaskAutomator/
 - **Message-based input is not universal.** Some games and apps ignore `PostMessage` input (for example those using raw input or anti-cheat). Standard windows, many emulators, and most desktop apps work.
 - **Capture depends on the app.** `PrintWindow` can return black frames for some GPU-rendered windows. The tool falls back to screen-region capture, which needs the window to be visible and not covered.
 - **Matching is scale-sensitive.** If the target window is resized or the UI scale changes after recording, re-record the affected steps.
-- **Small local model.** Gemma 4 E4B is used for classification, labeling and verification. Pixel-accurate localization is done by the OpenCV stage.
-- **Use responsibly.** Automating third-party software may violate its terms of service. This project is for personal and educational use.
 
 ---
 
@@ -283,9 +281,7 @@ Python · PyQt6 · OpenCV · NumPy · Pillow · mss · httpx · Win32 API (`ctyp
 - [ ] Multi-scale template matching for resized windows
 - [ ] Per-rule enable/disable and priority in the UI
 - [ ] Conditions (for example "only if X is *not* visible") and rule chaining
-- [ ] Optional OCR for text-button verification without the LLM
-- [ ] Packaged `.exe` build
-
+- [ ] Parallel windows run
 ---
 
 ## Acknowledgements
