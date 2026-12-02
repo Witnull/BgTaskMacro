@@ -1,19 +1,17 @@
 """
-Background Task Automator (TinyTask-style, Window-Bound, PyQt6 + llama.cpp VLM)
+Background Task Automator (Window-Bound Macro Recorder & Smart Auto-Clicker)
 Inspired by MerlinClicker (https://github.com/chienthan2vn/MerlinClicker)
 and TinyTask.
 
 Automates mouse clicks and keystrokes bound to a specific Windows application
 window (HWND) using Win32 PostMessageW so your real mouse cursor stays free
-for other work. Includes a compact floating HUD overlay, fast table editing,
-and a llama.cpp Vision LLM Locator ("LLM Click") to detect and click buttons
-only when they appear.
+for other work. Includes a compact floating HUD overlay, drag-and-drop action
+ordering, and pure OpenCV visual Smart Click detection (no LLM required).
 
 Requirements:
     - Windows 10 / 11
-    - Python 3.8+
-    - PyQt6>=6.6.0, httpx>=0.27.0, pillow>=10.0.0, mss>=9.0.1 (in requirements.txt)
-    - Optional local llama.cpp server (llama-server) with a Vision model
+    - Python 3.10+
+    - PyQt6, pillow, mss, numpy, opencv-python (in requirements.txt)
 """
 
 import base64
@@ -24,18 +22,12 @@ import io
 import json
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
-
-try:
-    import httpx
-except ImportError:
-    httpx = None
 
 try:
     from PIL import Image
@@ -55,27 +47,30 @@ except ImportError:
     cv2 = None
 
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
-    QDialog,
-    QListWidget,
-    QListWidgetItem,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -452,238 +447,10 @@ class Win32Backend:
         return True
 
 
-class GemmaServer:
-    """
-    Launches/reuses a local llama-server running Gemma 4 (E4B QAT) with its vision
-    projector (mmproj) from ./model, tuned for low-latency single-user VLM calls.
-    """
-
-    def __init__(self):
-        self.proc = None
-        self.base_url = "http://127.0.0.1:8080"
-        self.ready = threading.Event()
-        self.error = ""
-
-    @staticmethod
-    def _find_files():
-        model_dir = ROOT_DIR / "model"
-        ggufs = list(model_dir.glob("*.gguf")) if model_dir.exists() else []
-        mmproj = next((p for p in ggufs if "mmproj" in p.name.lower()), None)
-        draft = next((p for p in ggufs if p.name.lower().startswith("mtp-")), None)
-        mains = [p for p in ggufs if p is not mmproj and p is not draft]
-        main = max(mains, key=lambda p: p.stat().st_size) if mains else None
-        return main, mmproj, draft
-
-    @staticmethod
-    def _find_exe():
-        for pat in ("exe/**/llama-server.exe", "**/llama-server.exe"):
-            for p in ROOT_DIR.glob(pat):
-                if "venv" not in p.parts:
-                    return p
-        return None
-
-    def _healthy(self) -> bool:
-        try:
-            return httpx.get(self.base_url + "/health", timeout=1.0, trust_env=False).status_code == 200
-        except Exception:
-            return False
-
-    def start(self):
-        """Blocking; call from a background thread."""
-        if httpx is None:
-            self.error = "httpx missing"
-            return
-        if self._healthy():
-            self.ready.set()
-            return
-        main, mmproj, draft = self._find_files()
-        exe = self._find_exe()
-        if not exe or not main:
-            self.error = "llama-server.exe or Gemma model not found"
-            return
-        cmd = [
-            str(exe), "-m", str(main),
-            "-ngl", "99", "-c", "4096", "-np", "1",
-            "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
-            "--reasoning", "off", "--cache-reuse", "256",
-            "-b", "1024", "-ub", "1024",
-            "--image-max-tokens", "1120", "--image-min-tokens", "256",
-            "--port", "8080", "--host", "127.0.0.1",
-            "--threads", str(max(2, min(8, (os.cpu_count() or 4) // 2))),
-        ]
-        if mmproj:
-            cmd += ["--mmproj", str(mmproj)]
-        if draft:
-            cmd += ["--spec-type", "draft-mtp", "--spec-draft-model", str(draft),
-                    "--spec-draft-ngl", "99", "--spec-draft-n-max", "4"]
-        flags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
-        self.proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags
-        )
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                # Retry once without optional flags that older builds may reject
-                if draft or "--image-max-tokens" in cmd:
-                    self.error = "llama-server exited (try updating llama.cpp build)"
-                else:
-                    self.error = f"llama-server exited ({self.proc.returncode})"
-                return
-            if self._healthy():
-                self.ready.set()
-                return
-            time.sleep(0.2)
-        self.error = "llama-server start timeout"
-
-    def stop(self):
-        if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=3)
-            except Exception:
-                self.proc.kill()
-
-
-class LlamaCppVisionLocator:
-    """
-    Fast Gemma-4 vision locator via llama-server's OpenAI-compatible API.
-    Speedups: pooled keep-alive HTTP client, small JPEG payload, short output,
-    prompt-cache reuse, and a frame-hash cache that skips inference when the
-    window hasn't changed since the last query.
-    """
-
-    MAX_DIM = 1024
-    _client = None
-    _client_lock = threading.Lock()
-    _last = {}  # (target, url) -> (frame signature, result)
-    _JSON_RE = re.compile(r"\{.*?\}", re.DOTALL)
-
-    @classmethod
-    def _get_client(cls):
-        with cls._client_lock:
-            if cls._client is None:
-                cls._client = httpx.Client(
-                    timeout=httpx.Timeout(20.0, connect=2.0),
-                    trust_env=False,
-                    limits=httpx.Limits(max_keepalive_connections=2),
-                )
-            return cls._client
-
-    @staticmethod
-    def _signature(img) -> bytes:
-        return img.resize((32, 32), Image.Resampling.BILINEAR).convert("L").tobytes()
-
-    @staticmethod
-    def _same(a: bytes, b: bytes) -> bool:
-        return sum(abs(x - y) for x, y in zip(a, b)) < 32 * 32 * 0.6
-
-    @staticmethod
-    def _fail(reason: str) -> dict:
-        return {"found": False, "x": 0, "y": 0, "reason": reason}
-
-    @classmethod
-    def locate_element(
-        cls,
-        img,
-        target_prompt: str,
-        server_url: str = "http://127.0.0.1:8080/v1/chat/completions",
-        model: str = "gemma-4",
-        timeout_sec: float = 20.0,
-    ) -> dict:
-        if httpx is None or Image is None:
-            return cls._fail("Missing httpx or Pillow. Run: pip install httpx pillow")
-        if img is None:
-            return cls._fail("Window capture failed.")
-
-        orig_w, orig_h = img.size
-        key = (target_prompt, server_url)
-        sig = cls._signature(img)
-        prev = cls._last.get(key)
-        if prev and cls._same(prev[0], sig):
-            res = dict(prev[1])
-            res["reason"] = "(cached) " + res.get("reason", "")
-            return res
-
-        scale = 1.0
-        send_img = img
-        if max(orig_w, orig_h) > cls.MAX_DIM:
-            scale = cls.MAX_DIM / float(max(orig_w, orig_h))
-            send_img = img.resize(
-                (int(orig_w * scale), int(orig_h * scale)), Image.Resampling.BILINEAR
-            )
-        send_w, send_h = send_img.size
-        # Pad to a square canvas (top-left anchored) so normalized grounding is isotropic.
-        side = max(send_w, send_h)
-        if send_w != send_h:
-            canvas = Image.new("RGB", (side, side), (128, 128, 128))
-            canvas.paste(send_img, (0, 0))
-            send_img = canvas
-        span = side / scale  # square side expressed in original pixels
-        buf = io.BytesIO()
-        send_img.save(buf, format="JPEG", quality=80)
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
-        # Gemma grounding is most accurate with normalized (0-1000) box_2d output.
-        prompt = (
-            f"Detect this UI element: {target_prompt}. "
-            'Output JSON only: {"box_2d":[ymin,xmin,ymax,xmax]} normalized to 0-1000. '
-            'If it is not clearly visible and clickable now, output {"box_2d":null}.'
-        )
-        payload = {
-            "model": model,
-            "temperature": 0.0,
-            "max_tokens": 40,
-            "cache_prompt": True,
-            "stream": False,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                        {"type": "text", "text": prompt},
-                    ],
-                }
-            ],
-        }
-
-        try:
-            resp = cls._get_client().post(server_url.strip(), json=payload, timeout=timeout_sec)
-            resp.raise_for_status()
-            content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
-        except Exception as exc:
-            return cls._fail(f"llama.cpp error: {exc}")
-
-        m = re.search(r"\{.*\}", content, re.DOTALL)
-        if not m:
-            return cls._fail(f"Unparseable VLM response: {content[:80]}")
-        try:
-            txt = re.search(r"\{.*\}", content, re.DOTALL).group(0)
-            parsed = json.loads(txt)
-            box = parsed.get("box_2d")
-            found = bool(box) and len(box) == 4
-            rx = ry = 0
-            if found:
-                ymin, xmin, ymax, xmax = (float(v) for v in box)
-                rx = int(round((xmin + xmax) / 2000.0 * span))
-                ry = int(round((ymin + ymax) / 2000.0 * span))
-        except (ValueError, TypeError, AttributeError):
-            return cls._fail(f"Invalid JSON from VLM: {content[:80]}")
-
-        res = {
-            "found": found,
-            "x": max(0, min(orig_w - 1, rx)),
-            "y": max(0, min(orig_h - 1, ry)),
-            "reason": "found" if found else "not visible",
-        }
-        cls._last[key] = (sig, res)
-        return res
-
-
 REGION_PAD_X = 170  # half-width of watched region around recorded click (client px)
 REGION_PAD_Y = 110
 TEMPLATE_HALF_W = 56  # half-size of the reference button crop
 TEMPLATE_HALF_H = 36
-ROI_SIDE = 448  # square side the region crop is normalized to before the VLM sees it
 
 
 def _jpeg_b64(img, quality: int = 85) -> str:
@@ -747,12 +514,12 @@ def _is_dimmed_patch(hay: np.ndarray, x: int, y: int, w: int, h: int, ref_mean: 
 
 
 def match_template(
-    crop, origin: tuple, template_b64: str, threshold: float = MATCH_THRESHOLD, verify_text: bool = True
+    crop, origin: tuple, template_b64: str, threshold: float = MATCH_THRESHOLD
 ) -> dict:
     """
-    Locate a recorded game UI button inside a region crop.
-    Rejects dimmed buttons behind screen overlays (contrast/brightness check) and
-    supports both text buttons and borderless/full-icon buttons.
+    Pure OpenCV visual matcher (no LLM): locates a recorded UI button inside a region crop.
+    Combines full grayscale, inner-core grayscale + Sobel edge, RGB + Sobel edge,
+    high-confidence stroke match, and a dim/overlay guard.
     """
     cached = _TPL_CACHE.get(template_b64)
     if cached is None:
@@ -802,7 +569,8 @@ def match_template(
     )
     best_score = max(best_score, float(cgscore))
 
-    if cscore >= 0.82 and cgscore >= 0.65 and abs(cloc[0] - cgloc[0]) <= 4 and abs(cloc[1] - cgloc[1]) <= 4:
+    edge_thresh = max(0.55, threshold - 0.16)
+    if cscore >= threshold and cgscore >= edge_thresh and abs(cloc[0] - cgloc[0]) <= 4 and abs(cloc[1] - cgloc[1]) <= 4:
         if _is_dimmed_patch(hay, cloc[0], cloc[1], cw, ch, core_mean, core_std):
             return {"found": False, "x": 0, "y": 0, "score": best_score, "reason": "dimmed/behind overlay"}
         return {
@@ -813,25 +581,27 @@ def match_template(
             "reason": f"core {cscore:.2f}/edge {cgscore:.2f}",
         }
 
-    # 3. Full-icon (no text): color RGB + Sobel stroke match
-    if not verify_text:
-        _m, rgb_score, _ml, rgb_loc = cv2.minMaxLoc(
-            cv2.matchTemplate(hay_rgb, core_rgb, cv2.TM_CCOEFF_NORMED)
-        )
-        best_score = max(best_score, float(rgb_score))
-        if rgb_score >= 0.72 and cgscore >= 0.50 and abs(rgb_loc[0] - cgloc[0]) <= 6 and abs(rgb_loc[1] - cgloc[1]) <= 6:
-            if _is_dimmed_patch(hay, rgb_loc[0], rgb_loc[1], cw, ch, core_mean, core_std):
-                return {"found": False, "x": 0, "y": 0, "score": best_score, "reason": "dimmed/behind overlay"}
-            return {
-                "found": True,
-                "x": int(origin[0] + rgb_loc[0] + cw / 2),
-                "y": int(origin[1] + rgb_loc[1] + ch / 2),
-                "score": float(rgb_score),
-                "reason": f"icon {rgb_score:.2f}/edge {cgscore:.2f}",
-            }
+    # 3. Color RGB + Sobel stroke match (handles icons & colored buttons on moving BG)
+    _m, rgb_score, _ml, rgb_loc = cv2.minMaxLoc(
+        cv2.matchTemplate(hay_rgb, core_rgb, cv2.TM_CCOEFF_NORMED)
+    )
+    best_score = max(best_score, float(rgb_score))
+    rgb_thresh = max(0.68, threshold - 0.08)
+    rgb_edge_thresh = max(0.50, threshold - 0.25)
+    if rgb_score >= rgb_thresh and cgscore >= rgb_edge_thresh and abs(rgb_loc[0] - cgloc[0]) <= 5 and abs(rgb_loc[1] - cgloc[1]) <= 5:
+        if _is_dimmed_patch(hay, rgb_loc[0], rgb_loc[1], cw, ch, core_mean, core_std):
+            return {"found": False, "x": 0, "y": 0, "score": best_score, "reason": "dimmed/behind overlay"}
+        return {
+            "found": True,
+            "x": int(origin[0] + rgb_loc[0] + cw / 2),
+            "y": int(origin[1] + rgb_loc[1] + ch / 2),
+            "score": float(rgb_score),
+            "reason": f"color {rgb_score:.2f}/edge {cgscore:.2f}",
+        }
 
-    # 4. Borderless text over changing game BG: Sobel stroke match (verified by Gemma)
-    if verify_text and cgscore >= 0.56:
+    # 4. High-confidence borderless text/stroke match over changing game background
+    stroke_thresh = max(0.72, threshold - 0.06)
+    if cgscore >= stroke_thresh and cscore >= 0.55 and abs(cloc[0] - cgloc[0]) <= 4 and abs(cloc[1] - cgloc[1]) <= 4:
         if _is_dimmed_patch(hay, cgloc[0], cgloc[1], cw, ch, core_mean, core_std):
             return {"found": False, "x": 0, "y": 0, "score": float(cgscore), "reason": "dimmed/behind overlay"}
         return {
@@ -839,198 +609,32 @@ def match_template(
             "x": int(origin[0] + cgloc[0] + cw / 2),
             "y": int(origin[1] + cgloc[1] + ch / 2),
             "score": float(cgscore),
-            "reason": f"text/edge {cgscore:.2f}",
-            "needs_verify": True,
+            "reason": f"stroke {cgscore:.2f}",
         }
 
     return {"found": False, "x": 0, "y": 0, "score": best_score, "reason": f"no match ({best_score:.2f})"}
-
-
-def classify_button_with_llm(template_b64: str, server_url: str, model: str) -> tuple[bool, bool, str]:
-    """
-    Ask Gemma whether a recorded click crop is a UI button/icon, whether it has
-    readable text (vs icon-only), and a short label.
-    """
-    if _is_blank_crop(template_b64):
-        return False, False, "blank"
-    if httpx is None:
-        return True, False, ""
-    prompt = (
-        "Is there a clickable UI button, icon, or clickable UI text (e.g. Skip, Next, Confirm) "
-        "near the center of this image (NOT just empty background or game scenery)? "
-        'Reply ONLY JSON: {"button":true/false,"has_text":true/false,"label":"<1-3 words>"}'
-    )
-    payload = {
-        "model": model,
-        "temperature": 0.0,
-        "max_tokens": 36,
-        "stream": False,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + template_b64}},
-                    {"type": "text", "text": prompt},
-                ],
-            }
-        ],
-    }
-    try:
-        r = LlamaCppVisionLocator._get_client().post(server_url.strip(), json=payload, timeout=15)
-        r.raise_for_status()
-        content = (r.json()["choices"][0]["message"].get("content") or "").strip()
-        parsed = json.loads(re.search(r"\{.*\}", content, re.DOTALL).group(0))
-        is_btn = bool(parsed.get("button", True))
-        has_text = bool(parsed.get("has_text", False))
-        label = re.sub(r"[^\w \-\+\.]", "", str(parsed.get("label", ""))).strip()[:40]
-        return is_btn, has_text, label
-    except Exception:
-        return True, False, ""
-
-
-def verify_button_with_llm(crop_btn, hint: str, server_url: str, model: str) -> bool:
-    """
-    Fast text/active check on the matched button crop only (rejects 'CANCEL' when
-    watching for 'SKIP', and rejects dimmed buttons behind dark overlays).
-    """
-    if not hint or hint.lower() in ("button", "blank") or httpx is None or not server_url:
-        return True
-    sig = LlamaCppVisionLocator._signature(crop_btn)
-    key = ("verify", hint, server_url)
-    prev = LlamaCppVisionLocator._last.get(key)
-    if prev and LlamaCppVisionLocator._same(prev[0], sig):
-        return bool(prev[1])
-
-    payload = {
-        "model": model,
-        "temperature": 0.0,
-        "max_tokens": 4,
-        "stream": False,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + _jpeg_b64(crop_btn)}},
-                    {
-                        "type": "text",
-                        "text": f'Is this button active (NOT dimmed behind an overlay) and does its text match "{hint}"? Reply YES or NO.',
-                    },
-                ],
-            }
-        ],
-    }
-    try:
-        r = LlamaCppVisionLocator._get_client().post(server_url.strip(), json=payload, timeout=10)
-        r.raise_for_status()
-        ans = (r.json()["choices"][0]["message"].get("content") or "").strip().upper()
-        ok = ans.startswith("YES")
-    except Exception:
-        ok = True
-    LlamaCppVisionLocator._last[key] = (sig, ok)
-    return ok
 
 
 def locate_in_region(
     img,
     region: list,
     template_b64: str,
-    hint: str,
-    server_url: str,
-    model: str,
-    verify_text: bool = True,
+    threshold: float = MATCH_THRESHOLD,
 ) -> dict:
     """
-    Region-only locate: crops the captured window to `region`, shows Gemma the small
-    reference button + the small crop, and returns client-space click coords.
-    Much fewer image tokens than a full-window query.
+    Pure OpenCV region-only button locator (zero LLM, millisecond latency).
     """
-    fail = LlamaCppVisionLocator._fail
-    if httpx is None or Image is None or img is None:
-        return fail("Capture or httpx/Pillow unavailable.")
+    if cv2 is None or np is None or Image is None:
+        return {"found": False, "x": 0, "y": 0, "score": 0.0, "reason": "OpenCV/Pillow unavailable"}
+    if img is None:
+        return {"found": False, "x": 0, "y": 0, "score": 0.0, "reason": "Capture failed"}
     W, H = img.size
     l, t, r, b = (int(v) for v in region)
     l, t, r, b = max(0, l), max(0, t), min(W, r), min(H, b)
     if r - l < 8 or b - t < 8:
-        return fail("Region outside window.")
+        return {"found": False, "x": 0, "y": 0, "score": 0.0, "reason": "Region outside window"}
     crop = img.crop((l, t, r, b))
-
-    # Fast, exact path: template matching + LLM text verification when button has text.
-    if cv2 is not None and np is not None:
-        res = match_template(crop, (l, t), template_b64, verify_text=verify_text)
-        if res.get("found") and res.get("needs_verify") and not hint:
-            return {"found": False, "x": 0, "y": 0, "score": res.get("score", 0.0), "reason": "unverified edge match"}
-        if res.get("found") and verify_text and hint:
-            bx, by = res["x"], res["y"]
-            btn_crop = img.crop((
-                max(0, bx - TEMPLATE_HALF_W), max(0, by - TEMPLATE_HALF_H),
-                min(W, bx + TEMPLATE_HALF_W), min(H, by + TEMPLATE_HALF_H),
-            ))
-            if not verify_button_with_llm(btn_crop, hint, server_url, model):
-                return {"found": False, "x": 0, "y": 0, "score": res.get("score", 0.0), "reason": f"text != '{hint}'"}
-        return res
-
-    key = ("roi", template_b64[:64], tuple(region), server_url)
-    sig = LlamaCppVisionLocator._signature(crop)
-    prev = LlamaCppVisionLocator._last.get(key)
-    if prev and LlamaCppVisionLocator._same(prev[0], sig):
-        res = dict(prev[1])
-        res["reason"] = "(cached) " + res.get("reason", "")
-        return res
-
-    cw, ch = crop.size
-    scale = ROI_SIDE / float(max(cw, ch))
-    send = crop.resize((max(1, int(cw * scale)), max(1, int(ch * scale))), Image.Resampling.BILINEAR)
-    canvas = Image.new("RGB", (ROI_SIDE, ROI_SIDE), (128, 128, 128))
-    canvas.paste(send, (0, 0))
-    span = ROI_SIDE / scale  # square side in original crop pixels
-
-    hint_txt = f' (label: "{hint}")' if hint else ""
-    prompt = (
-        f"Image 1 is a reference UI button{hint_txt}. Image 2 is a screen region. "
-        "If that same button is clearly visible and clickable in Image 2, output JSON "
-        '{"box_2d":[ymin,xmin,ymax,xmax]} normalized 0-1000 for Image 2. '
-        'Otherwise output {"box_2d":null}.'
-    )
-    payload = {
-        "model": model,
-        "temperature": 0.0,
-        "max_tokens": 40,
-        "cache_prompt": True,
-        "stream": False,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + template_b64}},
-                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + _jpeg_b64(canvas)}},
-                    {"type": "text", "text": prompt},
-                ],
-            }
-        ],
-    }
-    try:
-        resp = LlamaCppVisionLocator._get_client().post(server_url.strip(), json=payload)
-        resp.raise_for_status()
-        content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
-        parsed = json.loads(re.search(r"\{.*\}", content, re.DOTALL).group(0))
-        box = parsed.get("box_2d")
-    except Exception as exc:
-        return fail(f"llama.cpp error: {exc}")
-
-    if not box or len(box) != 4:
-        res = {"found": False, "x": 0, "y": 0, "reason": "not visible"}
-    else:
-        ymin, xmin, ymax, xmax = (float(v) for v in box)
-        cx = l + (xmin + xmax) / 2000.0 * span
-        cy = t + (ymin + ymax) / 2000.0 * span
-        res = {
-            "found": True,
-            "x": int(max(l, min(r - 1, round(cx)))),
-            "y": int(max(t, min(b - 1, round(cy)))),
-            "reason": "found in region",
-        }
-    LlamaCppVisionLocator._last[key] = (sig, res)
-    return res
+    return match_template(crop, (l, t), template_b64, threshold=threshold)
 
 
 class RunStore:
@@ -1038,7 +642,7 @@ class RunStore:
 
     AUTO_DIR = ROOT_DIR / "autosaves"
     SAVED_DIR = ROOT_DIR / "saved_macros"
-    MAX_AUTOSAVES = 100
+    MAX_AUTOSAVES = 3
 
     @classmethod
     def _dir(cls, official: bool) -> Path:
@@ -1214,8 +818,123 @@ class WorkerSignals(QObject):
     recorded_action = pyqtSignal()
     playback_finished = pyqtSignal(int)
     hotkey_triggered = pyqtSignal(str)
-    llm_test_finished = pyqtSignal(dict)
-    rules_learned = pyqtSignal(str)
+
+
+class SettingsDialog(QDialog):
+    """Small, compact settings dialog."""
+
+    def __init__(self, parent, settings: dict):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setFixedWidth(320)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 10)
+        layout.setSpacing(8)
+
+        form = QFormLayout()
+        form.setSpacing(6)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+
+        self.repeat_spin = QSpinBox()
+        self.repeat_spin.setRange(0, 999999)
+        self.repeat_spin.setSpecialValueText("0 (loop)")
+        self.repeat_spin.setValue(int(settings.get("repeat", 0)))
+        form.addRow("Repeat:", self.repeat_spin)
+
+        self.speed_combo = QComboBox()
+        self.speed_combo.addItems(["0.5x", "1.0x", "1.5x", "2.0x", "4.0x"])
+        self.speed_combo.setCurrentText(str(settings.get("speed", "1.0x")))
+        form.addRow("Speed:", self.speed_combo)
+
+        self.threshold_spin = QDoubleSpinBox()
+        self.threshold_spin.setRange(0.50, 0.98)
+        self.threshold_spin.setSingleStep(0.02)
+        self.threshold_spin.setDecimals(2)
+        self.threshold_spin.setValue(float(settings.get("match_threshold", MATCH_THRESHOLD)))
+        self.threshold_spin.setToolTip("OpenCV visual match strictness for Smart Clicks (0.80 default).")
+        form.addRow("Smart match:", self.threshold_spin)
+
+        layout.addLayout(form)
+
+        self.repeat_normal_cb = QCheckBox("Loop normal clicks until next Smart Click")
+        self.repeat_normal_cb.setChecked(bool(settings.get("repeat_normal_after_smart", True)))
+        self.repeat_normal_cb.setToolTip(
+            "In Watch mode: after a Smart Click fires, repeat its following normal clicks "
+            "infinitely until another Smart Click appears (Smart -> Normal... -> Smart -> repeat)."
+        )
+        layout.addWidget(self.repeat_normal_cb)
+
+        self.resolve_child_cb = QCheckBox("Auto-resolve child controls")
+        self.resolve_child_cb.setChecked(bool(settings.get("resolve_child", True)))
+        layout.addWidget(self.resolve_child_cb)
+
+        self.show_hud_cb = QCheckBox("Show floating HUD")
+        self.show_hud_cb.setChecked(bool(settings.get("show_hud", True)))
+        layout.addWidget(self.show_hud_cb)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.adjustSize()
+
+    def values(self) -> dict:
+        return {
+            "repeat": self.repeat_spin.value(),
+            "speed": self.speed_combo.currentText(),
+            "match_threshold": round(self.threshold_spin.value(), 2),
+            "repeat_normal_after_smart": self.repeat_normal_cb.isChecked(),
+            "resolve_child": self.resolve_child_cb.isChecked(),
+            "show_hud": self.show_hud_cb.isChecked(),
+        }
+
+
+class ReorderableActionTable(QTableWidget):
+    """QTableWidget with clean internal row drag-and-drop reordering."""
+
+    rows_reordered = pyqtSignal(list, int)
+
+    def __init__(self, rows: int, cols: int, parent=None):
+        super().__init__(rows, cols, parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropOverwriteMode(False)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+
+    def dropEvent(self, event):
+        if event.source() is not self or event.isAccepted():
+            super().dropEvent(event)
+            return
+
+        source_rows = sorted({idx.row() for idx in self.selectionModel().selectedRows()})
+        if not source_rows:
+            event.ignore()
+            return
+
+        pos = event.position().toPoint()
+        drop_idx = self.indexAt(pos)
+        if not drop_idx.isValid():
+            target_row = self.rowCount()
+        else:
+            indicator = self.dropIndicatorPosition()
+            if indicator == QAbstractItemView.DropIndicatorPosition.BelowItem:
+                target_row = drop_idx.row() + 1
+            elif indicator == QAbstractItemView.DropIndicatorPosition.OnViewport:
+                target_row = self.rowCount()
+            else:
+                target_row = drop_idx.row()
+
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+        self.rows_reordered.emit(source_rows, target_row)
 
 
 class MiniHUD(QWidget):
@@ -1388,20 +1107,29 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         "Double Click",
         "Middle Click",
         "Key Press",
-        "LLM Click",
         "Smart Click",
     ]
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Background Task Automator (Window-Bound + llama.cpp Locator)")
-        self.resize(980, 720)
-        self.setMinimumSize(860, 600)
+        self.setWindowTitle("Background Task Automator")
+        self.resize(740, 520)
+        self.setMinimumSize(620, 420)
 
         self.windows_map: dict[str, int] = {}
         self.actions: list[dict] = []
         self.clipboard_actions: list[dict] = []
         self._updating_table = False
+
+        # Compact settings state (edited via SettingsDialog)
+        self.settings = {
+            "repeat": 0,
+            "speed": "1.0x",
+            "match_threshold": MATCH_THRESHOLD,
+            "repeat_normal_after_smart": True,
+            "resolve_child": True,
+            "show_hud": True,
+        }
 
         self.is_playing = False
         self.is_recording = False
@@ -1419,8 +1147,6 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         self.signals.recorded_action.connect(self._on_recorded_ui_update)
         self.signals.playback_finished.connect(self._on_playback_finished)
         self.signals.hotkey_triggered.connect(self._on_hotkey)
-        self.signals.llm_test_finished.connect(self._on_llm_test_finished)
-        self.signals.rules_learned.connect(self._on_rules_learned)
 
         self._build_ui()
 
@@ -1429,12 +1155,11 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             on_toggle_rec=self.toggle_recording,
             on_hide=self._hide_hud_from_button,
         )
-        self.hud.show()
+        if self.settings["show_hud"]:
+            self.hud.show()
 
         self.refresh_windows()
         self._sync_hud("IDLE", "Ready")
-        self.gemma = GemmaServer()
-        threading.Thread(target=self._boot_gemma, daemon=True).start()
 
         if IS_WINDOWS:
             self._start_hotkey_listener()
@@ -1443,186 +1168,135 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 "Preview mode (non-Windows OS): Win32 background execution requires Windows 10/11."
             )
 
-    def _boot_gemma(self):
-        self.signals.status_changed.emit("Starting Gemma 4 vision server...")
-        self.gemma.start()
-        if self.gemma.ready.is_set():
-            self.signals.status_changed.emit("Gemma 4 ready.")
-        else:
-            self.signals.status_changed.emit(f"Gemma 4 not ready: {self.gemma.error}")
-
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(10, 10, 10, 8)
-        main_layout.setSpacing(8)
+        main_layout.setContentsMargins(10, 8, 10, 6)
+        main_layout.setSpacing(6)
 
-        # 1. Target Window
-        win_group = QGroupBox("1. Target Window (Background Bound)")
-        win_layout = QHBoxLayout(win_group)
-
+        # Row 1: Target window + Settings + Runs
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        top_row.addWidget(QLabel("Window:"))
         self.window_combo = QComboBox()
         self.window_combo.currentIndexChanged.connect(
             lambda _idx: self._sync_hud("IDLE", f"Actions: {len(self.actions)}")
         )
-        win_layout.addWidget(self.window_combo, stretch=1)
+        top_row.addWidget(self.window_combo, stretch=1)
 
         refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self.refresh_windows)
-        win_layout.addWidget(refresh_btn)
+        top_row.addWidget(refresh_btn)
 
-        self.resolve_child_cb = QCheckBox("Auto-resolve child controls")
-        self.resolve_child_cb.setChecked(True)
-        win_layout.addWidget(self.resolve_child_cb)
+        runs_btn = QPushButton("Runs…")
+        runs_btn.setToolTip("Browse auto-saved runs and saved macros")
+        runs_btn.clicked.connect(self.open_runs_dialog)
+        top_row.addWidget(runs_btn)
 
-        main_layout.addWidget(win_group)
+        settings_btn = QPushButton("Settings")
+        settings_btn.setToolTip("Repeat, speed, Smart match threshold, HUD, and loop options")
+        settings_btn.clicked.connect(self.open_settings_dialog)
+        top_row.addWidget(settings_btn)
 
-        # 2. Macro Controls
-        rec_group = QGroupBox("2. TinyTask-Style Macro Controls")
-        rec_layout = QHBoxLayout(rec_group)
+        main_layout.addLayout(top_row)
+
+        # Row 2: Primary macro controls
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(6)
 
         self.record_btn = QPushButton("Record (F9)")
         self.record_btn.clicked.connect(self.toggle_recording)
-        rec_layout.addWidget(self.record_btn)
+        ctrl_row.addWidget(self.record_btn)
 
-        self.play_btn = QPushButton("Play / Start (F8)")
+        self.play_btn = QPushButton("Play (F8)")
         self.play_btn.clicked.connect(self.toggle_playback)
-        rec_layout.addWidget(self.play_btn)
+        ctrl_row.addWidget(self.play_btn)
 
-        rec_layout.addSpacing(10)
-        rec_layout.addWidget(QLabel("Repeat (0 = loop):"))
-        self.repeat_edit = QLineEdit("0")
-        self.repeat_edit.setFixedWidth(55)
-        rec_layout.addWidget(self.repeat_edit)
-
-        rec_layout.addSpacing(8)
-        rec_layout.addWidget(QLabel("Speed:"))
-        self.speed_combo = QComboBox()
-        self.speed_combo.addItems(["0.5x", "1.0x", "1.5x", "2.0x", "4.0x"])
-        self.speed_combo.setCurrentText("1.0x")
-        rec_layout.addWidget(self.speed_combo)
-
-        rec_layout.addSpacing(8)
-        self.smart_rec_cb = QCheckBox("Record clicks as Smart Click")
+        ctrl_row.addSpacing(8)
+        self.smart_rec_cb = QCheckBox("Record Smart")
         self.smart_rec_cb.setToolTip(
-            "Each recorded left click stores a small region + button crop. On playback the "
-            "click only fires when Gemma sees that button in that region."
+            "Capture a visual button crop on left click (pure OpenCV, no LLM). "
+            "Blank areas auto-convert to normal Left Clicks."
         )
         self.smart_rec_cb.setChecked(True)
-        rec_layout.addWidget(self.smart_rec_cb)
+        ctrl_row.addWidget(self.smart_rec_cb)
 
-        rec_layout.addSpacing(8)
-        self.watch_cb = QCheckBox("Watch mode (rules run forever)")
+        self.watch_cb = QCheckBox("Smart Watch")
         self.watch_cb.setToolTip(
-            "Learned rules: whenever a recorded button appears in its region, click it and "
-            "replay the steps that followed. Runs until you press F8."
+            "Watch for Smart Clicks and run their following normal clicks until the next Smart Click appears."
         )
         self.watch_cb.setChecked(True)
-        rec_layout.addWidget(self.watch_cb)
+        self.watch_cb.stateChanged.connect(lambda _s: self._refresh_table(self._selected_rows()))
+        ctrl_row.addWidget(self.watch_cb)
 
-        rec_layout.addSpacing(8)
-        self.show_hud_cb = QCheckBox("Show HUD")
-        self.show_hud_cb.setChecked(True)
-        self.show_hud_cb.stateChanged.connect(self._toggle_hud_visibility)
-        rec_layout.addWidget(self.show_hud_cb)
+        ctrl_row.addStretch()
 
-        rec_layout.addStretch()
-
-        runs_btn = QPushButton("Runs…")
-        runs_btn.setToolTip("Browse auto-saved runs and official macros (load / save / rename / delete)")
-        runs_btn.clicked.connect(self.open_runs_dialog)
-        rec_layout.addWidget(runs_btn)
-
-        load_btn = QPushButton("Load JSON")
+        load_btn = QPushButton("Load")
+        load_btn.setToolTip("Load JSON macro file")
         load_btn.clicked.connect(self.load_script)
-        rec_layout.addWidget(load_btn)
+        ctrl_row.addWidget(load_btn)
 
-        save_btn = QPushButton("Save JSON")
+        save_btn = QPushButton("Save")
+        save_btn.setToolTip("Save JSON macro file")
         save_btn.clicked.connect(self.save_script)
-        rec_layout.addWidget(save_btn)
+        ctrl_row.addWidget(save_btn)
 
-        main_layout.addWidget(rec_group)
+        main_layout.addLayout(ctrl_row)
 
-        # 3. llama.cpp Vision Locator Settings
-        llm_group = QGroupBox("3. llama.cpp Vision Locator (Smart Button Detection)")
-        llm_layout = QHBoxLayout(llm_group)
+        # Row 3: Slim dynamic Quick-Add bar
+        add_frame = QFrame()
+        add_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        add_row = QHBoxLayout(add_frame)
+        add_row.setContentsMargins(6, 4, 6, 4)
+        add_row.setSpacing(6)
 
-        llm_layout.addWidget(QLabel("llama-server URL:"))
-        self.llm_url_edit = QLineEdit("http://127.0.0.1:8080/v1/chat/completions")
-        llm_layout.addWidget(self.llm_url_edit, stretch=1)
-
-        llm_layout.addWidget(QLabel("Model:"))
-        self.llm_model_edit = QLineEdit("gemma-4")
-        self.llm_model_edit.setFixedWidth(120)
-        llm_layout.addWidget(self.llm_model_edit)
-
-        self.test_llm_btn = QPushButton("Test Locate")
-        self.test_llm_btn.clicked.connect(self.test_llm_locate)
-        llm_layout.addWidget(self.test_llm_btn)
-
-        main_layout.addWidget(llm_group)
-
-        # 4. Action Builder
-        builder_group = QGroupBox("4. Add Action")
-        builder_layout = QVBoxLayout(builder_group)
-
-        row1 = QHBoxLayout()
-        row1.addWidget(QLabel("Type:"))
         self.action_type_combo = QComboBox()
         self.action_type_combo.addItems(self.ACTION_TYPES)
-        row1.addWidget(self.action_type_combo)
+        self.action_type_combo.currentTextChanged.connect(self._update_add_row_fields)
+        add_row.addWidget(self.action_type_combo)
 
-        row1.addWidget(QLabel("X:"))
+        self.x_lbl = QLabel("X:")
+        add_row.addWidget(self.x_lbl)
         self.x_edit = QLineEdit("100")
-        self.x_edit.setFixedWidth(55)
-        row1.addWidget(self.x_edit)
+        self.x_edit.setFixedWidth(50)
+        add_row.addWidget(self.x_edit)
 
-        row1.addWidget(QLabel("Y:"))
+        self.y_lbl = QLabel("Y:")
+        add_row.addWidget(self.y_lbl)
         self.y_edit = QLineEdit("100")
-        self.y_edit.setFixedWidth(55)
-        row1.addWidget(self.y_edit)
+        self.y_edit.setFixedWidth(50)
+        add_row.addWidget(self.y_edit)
 
-        self.capture_btn = QPushButton("Pick Point (F6)")
+        self.capture_btn = QPushButton("Pick (F6)")
         self.capture_btn.clicked.connect(self.toggle_capture)
-        row1.addWidget(self.capture_btn)
+        add_row.addWidget(self.capture_btn)
 
-        row1.addWidget(QLabel("Key:"))
+        self.key_lbl = QLabel("Key:")
+        add_row.addWidget(self.key_lbl)
         self.key_edit = QLineEdit("SPACE")
-        self.key_edit.setFixedWidth(75)
-        row1.addWidget(self.key_edit)
+        self.key_edit.setFixedWidth(72)
+        add_row.addWidget(self.key_edit)
 
-        row1.addWidget(QLabel("Delay (ms):"))
-        self.delay_edit = QLineEdit("500")
-        self.delay_edit.setFixedWidth(65)
-        row1.addWidget(self.delay_edit)
+        add_row.addWidget(QLabel("Delay:"))
+        self.delay_edit = QLineEdit("300")
+        self.delay_edit.setFixedWidth(54)
+        self.delay_edit.setToolTip("Delay after action (ms)")
+        add_row.addWidget(self.delay_edit)
+        add_row.addWidget(QLabel("ms"))
 
-        row1.addStretch()
-        builder_layout.addLayout(row1)
+        add_row.addStretch()
 
-        row2 = QHBoxLayout()
-        row2.addWidget(QLabel("LLM Target Button:"))
-        self.llm_target_edit = QLineEdit("The green Confirm button")
-        self.llm_target_edit.setPlaceholderText("Describe the button to find & click (used for LLM Click)")
-        row2.addWidget(self.llm_target_edit, stretch=1)
-
-        add_btn = QPushButton("Add Action")
+        add_btn = QPushButton("+ Add")
         add_btn.clicked.connect(self.add_action)
-        row2.addWidget(add_btn)
-        builder_layout.addLayout(row2)
+        add_row.addWidget(add_btn)
 
-        main_layout.addWidget(builder_group)
+        main_layout.addWidget(add_frame)
+        self._update_add_row_fields(self.action_type_combo.currentText())
 
-        # 5. Action Sequence Table
-        seq_group = QGroupBox("5. Action Sequence (Double-click cell to edit | Ctrl+C / Ctrl+V / Ctrl+D)")
-        seq_layout = QHBoxLayout(seq_group)
-
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(
-            ["#", "Action Type", "Client (X, Y) / LLM Target", "Key", "Delay After (ms)"]
-        )
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        # Row 4: Full-width Drag-and-Drop Action Sequence Table
+        self.table = ReorderableActionTable(0, 4)
+        self.table.setHorizontalHeaderLabels(["#", "Type", "Target / Coords", "Delay (ms)"])
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked
             | QAbstractItemView.EditTrigger.EditKeyPressed
@@ -1632,14 +1306,14 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         self.table.customContextMenuRequested.connect(self._show_table_context_menu)
         self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.rows_reordered.connect(self._on_rows_reordered)
 
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        seq_layout.addWidget(self.table, stretch=1)
+        main_layout.addWidget(self.table, stretch=1)
 
         QShortcut(
             QKeySequence.StandardKey.Copy, self.table, context=Qt.ShortcutContext.WidgetShortcut
@@ -1654,57 +1328,70 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             QKeySequence.StandardKey.Delete, self.table, context=Qt.ShortcutContext.WidgetShortcut
         ).activated.connect(self.delete_selected)
 
-        btn_col = QVBoxLayout()
-        dup_btn = QPushButton("Duplicate (Ctrl+D)")
+        # Row 5: Compact table footer actions
+        foot_row = QHBoxLayout()
+        foot_row.setSpacing(6)
+
+        to_smart_btn = QPushButton("To Smart")
+        to_smart_btn.setToolTip("Convert selected click(s) to Smart Click using current window")
+        to_smart_btn.clicked.connect(self.convert_to_smart)
+        foot_row.addWidget(to_smart_btn)
+
+        to_normal_btn = QPushButton("To Normal")
+        to_normal_btn.setToolTip("Convert selected Smart Click(s) to normal Left Click")
+        to_normal_btn.clicked.connect(self.convert_to_normal)
+        foot_row.addWidget(to_normal_btn)
+
+        dup_btn = QPushButton("Duplicate")
         dup_btn.clicked.connect(self.duplicate_selected)
-        btn_col.addWidget(dup_btn)
+        foot_row.addWidget(dup_btn)
 
-        copy_btn = QPushButton("Copy (Ctrl+C)")
-        copy_btn.clicked.connect(self.copy_selected)
-        btn_col.addWidget(copy_btn)
-
-        paste_btn = QPushButton("Paste (Ctrl+V)")
-        paste_btn.clicked.connect(self.paste_actions)
-        btn_col.addWidget(paste_btn)
-
-        btn_col.addSpacing(8)
-
-        up_btn = QPushButton("Move Up")
-        up_btn.clicked.connect(lambda: self.move_selected(-1))
-        btn_col.addWidget(up_btn)
-
-        down_btn = QPushButton("Move Down")
-        down_btn.clicked.connect(lambda: self.move_selected(1))
-        btn_col.addWidget(down_btn)
-
-        del_btn = QPushButton("Delete (Del)")
+        del_btn = QPushButton("Delete")
         del_btn.clicked.connect(self.delete_selected)
-        btn_col.addWidget(del_btn)
+        foot_row.addWidget(del_btn)
 
-        clear_btn = QPushButton("Clear All")
+        clear_btn = QPushButton("Clear")
         clear_btn.clicked.connect(self.clear_actions)
-        btn_col.addWidget(clear_btn)
-        btn_col.addStretch()
+        foot_row.addWidget(clear_btn)
 
-        seq_layout.addLayout(btn_col)
-        main_layout.addWidget(seq_group, stretch=1)
+        foot_row.addStretch()
+        hint_lbl = QLabel("Drag rows to reorder · Double-click to edit")
+        hint_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
+        foot_row.addWidget(hint_lbl)
 
-        # 6. Status Bar
+        main_layout.addLayout(foot_row)
+
         self.statusBar().showMessage(
-            "Ready. Use 'LLM Click' with llama-server to detect & click buttons only when visible."
+            "Ready (No-LLM OpenCV Smart Mode). Press F9 to record or F8 to play."
         )
+
+    def _update_add_row_fields(self, atype: str):
+        is_key = atype == "Key Press"
+        for w in (self.x_lbl, self.x_edit, self.y_lbl, self.y_edit, self.capture_btn):
+            w.setVisible(not is_key)
+        for w in (self.key_lbl, self.key_edit):
+            w.setVisible(is_key)
+
+    def open_settings_dialog(self):
+        dlg = SettingsDialog(self, self.settings)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.settings.update(dlg.values())
+            if self.settings["show_hud"]:
+                self.hud.show()
+            else:
+                self.hud.hide()
+            self._refresh_table(self._selected_rows())
+            self._set_status(
+                f"Settings saved (speed {self.settings['speed']}, "
+                f"match {self.settings['match_threshold']:.2f}, "
+                f"normal loop {'on' if self.settings['repeat_normal_after_smart'] else 'off'})."
+            )
 
     def _set_status(self, text: str):
         self.statusBar().showMessage(text)
 
-    def _toggle_hud_visibility(self):
-        if self.show_hud_cb.isChecked():
-            self.hud.show()
-        else:
-            self.hud.hide()
-
     def _hide_hud_from_button(self):
-        self.show_hud_cb.setChecked(False)
+        self.settings["show_hud"] = False
         self.hud.hide()
 
     def _sync_hud(self, state: str, progress_text: str):
@@ -1733,43 +1420,55 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         self._updating_table = True
         try:
             self.table.setRowCount(len(self.actions))
+            watch_on = self.watch_cb.isChecked() and any(
+                a["type"] == "Smart Click" for a in self.actions
+            )
+            loop_normals = self.settings.get("repeat_normal_after_smart", True)
+            seen_smart = False
+            bold_font = QFont()
+            bold_font.setBold(True)
+
             for row, act in enumerate(self.actions):
-                if act["type"] == "Key Press":
-                    target_str = "-"
-                elif act["type"] == "LLM Click":
-                    target_str = f"LLM: {act.get('target_prompt', '')}"
-                elif act["type"] == "Smart Click":
-                    rg = act.get("region") or [0, 0, 0, 0]
-                    target_str = (
-                        f"Smart '{act.get('target_prompt', '') or 'button'}' @ ({act['x']}, {act['y']}) "
-                        f"region {rg[2] - rg[0]}x{rg[3] - rg[1]}"
-                    )
+                atype = act["type"]
+                is_smart = atype == "Smart Click"
+                if is_smart:
+                    seen_smart = True
+
+                if atype == "Key Press":
+                    target_str = f"Key: {act.get('key', 'SPACE')}"
+                elif is_smart:
+                    label = act.get("target_prompt", "").strip() or f"Button #{row + 1}"
+                    target_str = f"'{label}' @ ({act['x']}, {act['y']})"
+                elif atype == "LLM Click":
+                    target_str = f"Legacy LLM: {act.get('target_prompt', '')}"
                 else:
                     target_str = f"({act['x']}, {act['y']})"
 
-                key_str = act.get("key", "-") if act["type"] == "Key Press" else "-"
+                type_label = atype
+                if watch_on and not is_smart:
+                    suffix = " ↻" if loop_normals else ""
+                    type_label = f"  ↳ {atype}{suffix}" if seen_smart else f"{atype}{suffix}"
 
                 idx_item = QTableWidgetItem(str(row + 1))
                 idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-                type_item = QTableWidgetItem(act["type"])
+                type_item = QTableWidgetItem(type_label)
                 type_item.setFlags(type_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if is_smart:
+                    type_item.setFont(bold_font)
+                    type_item.setForeground(QColor("#16a34a"))
 
                 target_item = QTableWidgetItem(target_str)
                 target_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-                key_item = QTableWidgetItem(key_str)
-                key_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-
-                delay_item = QTableWidgetItem(str(act["delay_ms"]))
+                delay_item = QTableWidgetItem(str(act.get("delay_ms", 100)))
                 delay_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
                 self.table.setItem(row, 0, idx_item)
                 self.table.setItem(row, 1, type_item)
                 self.table.setItem(row, 2, target_item)
-                self.table.setItem(row, 3, key_item)
-                self.table.setItem(row, 4, delay_item)
+                self.table.setItem(row, 3, delay_item)
 
             if select_rows:
                 self.table.clearSelection()
@@ -1782,45 +1481,19 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
     def _selected_rows(self) -> list[int]:
         return sorted({idx.row() for idx in self.table.selectionModel().selectedRows()})
 
-    # --- Test llama.cpp Locator ---
-    def test_llm_locate(self):
-        if not IS_WINDOWS:
-            QMessageBox.information(self, "Windows Only", "Window capture requires Windows.")
+    def _on_rows_reordered(self, source_rows: list[int], target_row: int):
+        if not source_rows:
             return
-        hwnd = self.get_selected_hwnd()
-        if not hwnd or not Win32Backend.is_valid_window(hwnd):
-            QMessageBox.warning(self, "No Window", "Please select a valid target window first.")
-            return
-        target_prompt = self.llm_target_edit.text().strip()
-        if not target_prompt:
-            QMessageBox.warning(self, "No Target", "Enter an LLM Target Button description first.")
-            return
-
-        self.test_llm_btn.setEnabled(False)
-        self._set_status("Capturing target window and querying llama.cpp...")
-        server_url = self.llm_url_edit.text().strip()
-        model = self.llm_model_edit.text().strip()
-
-        def worker():
-            img = Win32Backend.capture_window_image(hwnd)
-            res = LlamaCppVisionLocator.locate_element(img, target_prompt, server_url, model)
-            self.signals.llm_test_finished.emit(res)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_llm_test_finished(self, res: dict):
-        self.test_llm_btn.setEnabled(True)
-        if res.get("found"):
-            x, y = res["x"], res["y"]
-            self.x_edit.setText(str(x))
-            self.y_edit.setText(str(y))
-            msg = f"LLM found target at ({x}, {y}) — {res.get('reason', '')}"
-            self._set_status(msg)
-            QMessageBox.information(self, "LLM Locator Match", msg)
-        else:
-            msg = f"Not found: {res.get('reason', 'Unknown')}"
-            self._set_status(msg)
-            QMessageBox.warning(self, "LLM Locator", msg)
+        moving = [self.actions[r] for r in source_rows]
+        shift = sum(1 for r in source_rows if r < target_row)
+        insert_at = max(0, target_row - shift)
+        for r in reversed(source_rows):
+            self.actions.pop(r)
+        for offset, act in enumerate(moving):
+            self.actions.insert(insert_at + offset, act)
+        new_sel = list(range(insert_at, insert_at + len(moving)))
+        self._refresh_table(new_sel)
+        self._set_status(f"Reordered {len(moving)} action(s) to row #{insert_at + 1}.")
 
     # --- Inline Double-Click Editing ---
     def _on_cell_double_clicked(self, row: int, col: int):
@@ -1838,11 +1511,17 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 False,
             )
             if ok and choice:
-                self.actions[row]["type"] = choice
-                if choice == "Key Press" and not self.actions[row].get("key"):
-                    self.actions[row]["key"] = "SPACE"
-                if choice == "LLM Click" and not self.actions[row].get("target_prompt"):
-                    self.actions[row]["target_prompt"] = self.llm_target_edit.text().strip()
+                act = self.actions[row]
+                if choice == "Smart Click" and not (act.get("template") and act.get("region")):
+                    hwnd = self.get_selected_hwnd()
+                    fields = make_smart_fields(Win32Backend.capture_window_image(hwnd), act.get("x", 0), act.get("y", 0)) if hwnd else {}
+                    if not fields:
+                        QMessageBox.warning(self, "Capture Failed", "Select a valid target window to capture the button crop.")
+                        return
+                    act.update(fields)
+                act["type"] = choice
+                if choice == "Key Press" and not act.get("key"):
+                    act["key"] = "SPACE"
                 self._refresh_table([row])
                 self._set_status(f"Updated row #{row + 1} type to {choice}.")
 
@@ -1858,11 +1537,22 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         text = item.text().strip()
 
         if col == 2:
-            if act["type"] == "LLM Click":
-                cleaned = re.sub(r"^LLM:\s*", "", text, flags=re.IGNORECASE).strip()
+            if act["type"] == "Key Press":
+                cleaned = re.sub(r"^Key:\s*", "", text, flags=re.IGNORECASE).strip()
                 if cleaned:
-                    act["target_prompt"] = cleaned
-                    self._set_status(f"Updated row #{row + 1} LLM target to '{cleaned}'.")
+                    act["key"] = cleaned.upper()
+                    self._set_status(f"Updated row #{row + 1} key to {act['key']}.")
+            elif act["type"] == "Smart Click":
+                # Allow editing label (e.g. 'Confirm' or plain text) and/or coordinates
+                m = re.match(r"^'?([^'@]+?)'?\s*(?:@\s*\((-?\d+)\s*,\s*(-?\d+)\))?$", text)
+                if m:
+                    new_label = m.group(1).strip()
+                    if new_label:
+                        act["target_prompt"] = new_label
+                    if m.group(2) is not None and m.group(3) is not None:
+                        act["x"] = int(m.group(2))
+                        act["y"] = int(m.group(3))
+                    self._set_status(f"Updated row #{row + 1} Smart Click '{act.get('target_prompt', '')}'.")
             else:
                 nums = re.findall(r"-?\d+", text)
                 if len(nums) >= 2:
@@ -1878,12 +1568,6 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self._refresh_table([row])
 
         elif col == 3:
-            if text and text != "-":
-                act["key"] = text.upper()
-                self._set_status(f"Updated row #{row + 1} key to {act['key']}.")
-            self._refresh_table([row])
-
-        elif col == 4:
             try:
                 delay_val = max(0, int(text))
                 act["delay_ms"] = delay_val
@@ -1914,9 +1598,15 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
         menu.addSeparator()
 
-        smart_act = menu.addAction("Convert to Smart Click (region + button crop)")
+        smart_act = menu.addAction("Convert to Smart Click")
         smart_act.setEnabled(has_sel)
         smart_act.triggered.connect(self.convert_to_smart)
+
+        normal_act = menu.addAction("Convert to Normal Click")
+        normal_act.setEnabled(has_sel)
+        normal_act.triggered.connect(self.convert_to_normal)
+
+        menu.addSeparator()
 
         up_act = menu.addAction("Move Up")
         up_act.setEnabled(has_sel)
@@ -1982,11 +1672,29 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 fields = make_smart_fields(img, act["x"], act["y"])
                 if fields:
                     act["type"] = "Smart Click"
-                    act.setdefault("target_prompt", "")
+                    act.setdefault("target_prompt", f"Button #{r + 1}")
                     act.update(fields)
                     n += 1
         self._refresh_table(rows)
         self._set_status(f"Converted {n} row(s) to Smart Click (button must be visible now).")
+
+    def convert_to_normal(self):
+        """Turn selected Smart Click rows into normal Left Clicks."""
+        rows = self._selected_rows()
+        if not rows:
+            return
+        n = 0
+        for r in rows:
+            act = self.actions[r]
+            if act["type"] == "Smart Click":
+                act["type"] = "Left Click"
+                act.pop("template", None)
+                act.pop("region", None)
+                act.pop("verify_text", None)
+                act["target_prompt"] = ""
+                n += 1
+        self._refresh_table(rows)
+        self._set_status(f"Converted {n} row(s) to normal Left Click.")
 
     def duplicate_selected(self):
         rows = self._selected_rows()
@@ -2005,24 +1713,19 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
     def add_action(self):
         atype = self.action_type_combo.currentText()
         try:
-            x = int(self.x_edit.text())
-            y = int(self.y_edit.text())
+            x = int(self.x_edit.text()) if atype != "Key Press" else 0
+            y = int(self.y_edit.text()) if atype != "Key Press" else 0
             delay_ms = max(0, int(self.delay_edit.text()))
         except ValueError:
             QMessageBox.critical(self, "Invalid Input", "X, Y, and Delay must be integers.")
-            return
-
-        target_prompt = self.llm_target_edit.text().strip()
-        if atype == "LLM Click" and not target_prompt:
-            QMessageBox.warning(self, "Missing Target", "Enter an LLM Target Button description.")
             return
 
         action = {
             "type": atype,
             "x": x,
             "y": y,
-            "key": self.key_edit.text().strip().upper(),
-            "target_prompt": target_prompt if atype == "LLM Click" else "",
+            "key": self.key_edit.text().strip().upper() if atype == "Key Press" else "",
+            "target_prompt": "",
             "delay_ms": delay_ms,
         }
         if atype == "Smart Click":
@@ -2032,7 +1735,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 QMessageBox.warning(self, "Capture failed", "Select a valid window to capture the button.")
                 return
             action.update(fields)
-            action["target_prompt"] = target_prompt
+            action["target_prompt"] = f"Button #{len(self.actions) + 1}"
         self.actions.append(action)
         self._refresh_table([len(self.actions) - 1])
         if not self.is_playing and not self.is_recording:
@@ -2070,29 +1773,29 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
     def _build_payload(self) -> dict:
         return {
-            "version": "1.2",
+            "version": "2.0",
             "window_title": self.window_combo.currentText(),
-            "llm_url": self.llm_url_edit.text().strip(),
-            "llm_model": self.llm_model_edit.text().strip(),
+            "settings": dict(self.settings),
             "actions": self.actions,
         }
 
+    def _actions_signature(self) -> str:
+        return json.dumps(self.actions, sort_keys=True)
+
     def _apply_payload(self, payload: dict, source: str = ""):
-        self.actions = payload.get("actions", [])
-        if payload.get("llm_url"):
-            self.llm_url_edit.setText(payload["llm_url"])
-        if payload.get("llm_model"):
-            self.llm_model_edit.setText(payload["llm_model"])
-        self._last_autosave_sig = json.dumps(self.actions, sort_keys=True)
+        self.actions = copy.deepcopy(payload.get("actions", []))
+        if isinstance(payload.get("settings"), dict):
+            self.settings.update(payload["settings"])
+        self._last_autosave_sig = self._actions_signature()
         self._refresh_table()
         self._set_status(f"Loaded {len(self.actions)} actions {source}")
         self._sync_hud("IDLE", f"Loaded {len(self.actions)} actions")
 
     def autosave(self, reason: str = ""):
-        """Auto-save current actions to autosaves/ (skips empty / unchanged)."""
+        """Auto-save current actions to autosaves/ (max 3 kept; skips empty or unchanged/just-loaded)."""
         if not self.actions:
             return
-        sig = json.dumps(self.actions, sort_keys=True)
+        sig = self._actions_signature()
         if sig == getattr(self, "_last_autosave_sig", None):
             return
         try:
@@ -2118,6 +1821,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             return
         with open(path, "w", encoding="utf-8") as f:
             json.dump(self._build_payload(), f, indent=2)
+        self._last_autosave_sig = self._actions_signature()
         self._set_status(f"Saved {len(self.actions)} actions to {path}")
 
     def load_script(self):
@@ -2145,12 +1849,12 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
         if self.is_capturing:
             self.is_capturing = False
-            self.capture_btn.setText("Pick Point (F6)")
+            self.capture_btn.setText("Pick (F6)")
             self._set_status("Point capture stopped.")
             self._sync_hud("IDLE", f"Actions: {len(self.actions)}")
         else:
             self.is_capturing = True
-            self.capture_btn.setText("Capturing... (F6/Click)")
+            self.capture_btn.setText("Picking... (F6)")
             self._set_status("Move mouse over target window; left-click or press F6 to lock X, Y.")
             self._sync_hud("CAPTURING", "Hover target & click / F6")
             threading.Thread(target=self._capture_loop, args=(hwnd,), daemon=True).start()
@@ -2176,7 +1880,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self._sync_hud("CAPTURING", f"Cursor: ({x}, {y})")
 
     def _finish_capture(self):
-        self.capture_btn.setText("Pick Point (F6)")
+        self.capture_btn.setText("Pick (F6)")
         self._set_status(f"Captured client coordinates: ({self.x_edit.text()}, {self.y_edit.text()})")
         self._sync_hud("IDLE", f"Picked ({self.x_edit.text()}, {self.y_edit.text()})")
 
@@ -2196,12 +1900,17 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self.record_stop_event.set()
             self.is_recording = False
             self.record_btn.setText("Record (F9)")
-            self._set_status(f"Recording stopped. {len(self.actions)} actions in sequence.")
-            self._sync_hud("IDLE", f"Recorded {len(self.actions)} actions")
-            if any(a["type"] == "Smart Click" for a in self.actions):
-                threading.Thread(target=self._learn_rules_worker, daemon=True).start()
+            self._finalize_recorded_smart_clicks()
+            self._refresh_table()
+            self.autosave("after recording")
+            _, rules = self.build_rules(self.actions)
+            if rules:
+                self._set_status(
+                    f"Recording stopped: {len(self.actions)} actions ({len(rules)} Smart trigger(s)). Press F8 to play."
+                )
             else:
-                self.autosave("after recording")
+                self._set_status(f"Recording stopped. {len(self.actions)} actions in sequence.")
+            self._sync_hud("IDLE", f"Recorded {len(self.actions)} actions")
         else:
             self.record_stop_event.clear()
             self.is_recording = True
@@ -2209,6 +1918,25 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self._set_status("Recording clicks & keys inside target window... Press F9 to stop.")
             self._sync_hud("RECORDING", f"Recorded: {len(self.actions)} actions")
             threading.Thread(target=self._record_loop, args=(hwnd,), daemon=True).start()
+
+    def _finalize_recorded_smart_clicks(self):
+        """
+        Instant non-LLM post-processing: convert blank/flat recorded crops into normal
+        Left Clicks, and assign clean default labels to valid Smart Clicks.
+        """
+        btn_num = 0
+        for act in self.actions:
+            if act["type"] == "Smart Click" and act.get("template"):
+                if _is_blank_crop(act["template"]):
+                    act["type"] = "Left Click"
+                    act.pop("template", None)
+                    act.pop("region", None)
+                    act.pop("verify_text", None)
+                    act["target_prompt"] = ""
+                else:
+                    btn_num += 1
+                    if not act.get("target_prompt"):
+                        act["target_prompt"] = f"Button {btn_num}"
 
     def _record_loop(self, hwnd: int):
         last_event_time = time.monotonic()
@@ -2286,7 +2014,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self.stop_event.set()
             self._play_run_id += 1
             self.is_playing = False
-            self.play_btn.setText("Play / Start (F8)")
+            self.play_btn.setText("Play (F8)")
             self._set_status("Playback stopped.")
             self._sync_hud("IDLE", f"Stopped | Actions: {len(self.actions)}")
             return
@@ -2299,16 +2027,11 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             QMessageBox.information(self, "Empty Script", "Add or record at least one action first.")
             return
 
-        try:
-            repeat_count = max(0, int(self.repeat_edit.text()))
-        except ValueError:
-            QMessageBox.critical(self, "Invalid Repeat", "Repeat count must be a non-negative integer.")
-            return
-
-        speed = float(self.speed_combo.currentText().rstrip("x"))
-        resolve_child = self.resolve_child_cb.isChecked()
-        llm_url = self.llm_url_edit.text().strip()
-        llm_model = self.llm_model_edit.text().strip()
+        repeat_count = max(0, int(self.settings.get("repeat", 0)))
+        speed = float(str(self.settings.get("speed", "1.0x")).rstrip("x"))
+        resolve_child = bool(self.settings.get("resolve_child", True))
+        threshold = float(self.settings.get("match_threshold", MATCH_THRESHOLD))
+        repeat_normal_after_smart = bool(self.settings.get("repeat_normal_after_smart", True))
 
         run_stop = threading.Event()
         self.stop_event = run_stop
@@ -2321,13 +2044,31 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         if self.watch_cb.isChecked() and any(a["type"] == "Smart Click" for a in self.actions):
             threading.Thread(
                 target=self._watch_loop,
-                args=(hwnd, list(self.actions), speed, resolve_child, llm_url, llm_model, run_id, run_stop),
+                args=(
+                    hwnd,
+                    copy.deepcopy(self.actions),
+                    speed,
+                    resolve_child,
+                    threshold,
+                    repeat_normal_after_smart,
+                    run_id,
+                    run_stop,
+                ),
                 daemon=True,
             ).start()
             return
         threading.Thread(
             target=self._playback_loop,
-            args=(hwnd, list(self.actions), repeat_count, speed, resolve_child, llm_url, llm_model, run_id, run_stop),
+            args=(
+                hwnd,
+                copy.deepcopy(self.actions),
+                repeat_count,
+                speed,
+                resolve_child,
+                threshold,
+                run_id,
+                run_stop,
+            ),
             daemon=True,
         ).start()
 
@@ -2338,8 +2079,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         repeat_count: int,
         speed: float,
         resolve_child: bool,
-        llm_url: str,
-        llm_model: str,
+        threshold: float,
         run_id: int,
         run_stop: threading.Event,
     ):
@@ -2367,26 +2107,14 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 )
 
                 atype = act["type"]
-                if atype == "Left Click":
-                    Win32Backend.send_click(hwnd, act["x"], act["y"], "left", False, resolve_child)
-                elif atype == "Right Click":
-                    Win32Backend.send_click(hwnd, act["x"], act["y"], "right", False, resolve_child)
-                elif atype == "Double Click":
-                    Win32Backend.send_click(hwnd, act["x"], act["y"], "left", True, resolve_child)
-                elif atype == "Middle Click":
-                    Win32Backend.send_click(hwnd, act["x"], act["y"], "middle", False, resolve_child)
-                elif atype == "Key Press":
-                    Win32Backend.send_key(hwnd, act["key"])
+                if atype in ("Left Click", "Right Click", "Double Click", "Middle Click", "Key Press"):
+                    self._run_simple_action(hwnd, act, resolve_child)
                 elif atype == "Smart Click":
                     if not act.get("template") or not act.get("region"):
                         self.signals.status_changed.emit("Smart Click missing region/template.")
                     else:
                         img = Win32Backend.capture_window_image(hwnd)
-                        res = locate_in_region(
-                            img, act["region"], act["template"],
-                            act.get("target_prompt", "").strip(), llm_url, llm_model,
-                            verify_text=bool(act.get("verify_text", True)),
-                        )
+                        res = locate_in_region(img, act["region"], act["template"], threshold=threshold)
                         if res.get("found"):
                             Win32Backend.send_click(
                                 hwnd, res["x"], res["y"], "left", False, resolve_child
@@ -2398,23 +2126,6 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                             self.signals.status_changed.emit(
                                 f"Smart click skipped step {idx} ({res.get('reason', 'not visible')})"
                             )
-                elif atype == "LLM Click":
-                    target_prompt = act.get("target_prompt", "").strip()
-                    img = Win32Backend.capture_window_image(hwnd)
-                    res = LlamaCppVisionLocator.locate_element(
-                        img, target_prompt, server_url=llm_url, model=llm_model
-                    )
-                    if res.get("found"):
-                        Win32Backend.send_click(
-                            hwnd, res["x"], res["y"], "left", False, resolve_child
-                        )
-                        self.signals.status_changed.emit(
-                            f"LLM clicked '{target_prompt}' at ({res['x']}, {res['y']})"
-                        )
-                    else:
-                        self.signals.status_changed.emit(
-                            f"LLM skipped '{target_prompt}' ({res.get('reason', 'not visible')})"
-                        )
 
                 delay_sec = max(0.005, (act.get("delay_ms", 100) / 1000.0) / speed)
                 self._interruptible_sleep(delay_sec, run_stop)
@@ -2423,66 +2134,56 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self.is_playing = False
         self.signals.playback_finished.emit(run_id)
 
-    # --- Rule learning + indefinite watch mode ---
+    # --- Smart + Normal Rule Builder & Watch Loop ---
     @staticmethod
-    def build_rules(actions: list[dict]) -> list[dict]:
+    def build_rules(actions: list[dict]) -> tuple[list[dict], list[dict]]:
         """
-        Learn rules from a recording: each Smart Click is a trigger (button appears in its
-        region); the actions recorded after it (until the next trigger) are its follow-ups.
-        Cooldown ~ the time the user needed for that sequence, so it never spams.
+        Group actions into:
+        - leading_normals: normal actions placed before the first Smart Click
+        - rules: list of {"trigger": smart_act, "then": [normal_acts_until_next_smart], "cooldown": float}
         """
+        leading_normals: list[dict] = []
         rules: list[dict] = []
         for act in actions:
             if act["type"] == "Smart Click" and act.get("template") and act.get("region"):
                 rules.append({"trigger": act, "then": [], "cooldown": 0.0})
-            elif rules:
-                rules[-1]["then"].append(act)
+            elif act["type"] in ("Left Click", "Right Click", "Double Click", "Middle Click", "Key Press"):
+                if rules:
+                    rules[-1]["then"].append(act)
+                else:
+                    leading_normals.append(act)
         for rule in rules:
-            span_ms = rule["trigger"].get("delay_ms", 100) + sum(a.get("delay_ms", 100) for a in rule["then"])
-            rule["cooldown"] = max(1.0, span_ms / 1000.0)
-        return rules
+            trig_ms = rule["trigger"].get("delay_ms", 100)
+            rule["cooldown"] = max(0.8, trig_ms / 1000.0)
+        return leading_normals, rules
 
-    def _learn_rules_worker(self):
-        """
-        Let Gemma classify each recorded click: real buttons stay Smart Click triggers,
-        while blank/scenery clicks become sequential Left Clicks after the previous button.
-        """
-        url, model = self.llm_url_edit.text().strip(), self.llm_model_edit.text().strip()
-        gemma_ok = self.gemma.ready.is_set() or self.gemma.ready.wait(timeout=5)
-        for act in self.actions:
-            if act["type"] == "Smart Click" and act.get("template") and not act.get("target_prompt"):
-                if gemma_ok:
-                    is_btn, has_text, label = classify_button_with_llm(act["template"], url, model)
-                else:
-                    is_btn, has_text, label = not _is_blank_crop(act["template"]), False, ""
-                if not is_btn:
-                    act["type"] = "Left Click"
-                    act.pop("template", None)
-                    act.pop("region", None)
-                    act.pop("verify_text", None)
-                    act["target_prompt"] = ""
-                else:
-                    act["verify_text"] = has_text
-                    if label:
-                        act["target_prompt"] = label
-        lines = []
-        for i, rule in enumerate(self.build_rules(self.actions), 1):
-            trig = rule["trigger"]
-            follow = ", ".join(
-                f"{a['type']}{' ' + a['key'] if a.get('key') else ''}" for a in rule["then"]
-            )
-            lines.append(
-                f"Rule {i}: when '{trig.get('target_prompt') or 'button'}' appears "
-                f"-> click" + (f", then {follow}" if follow else "") + f" (cooldown {rule['cooldown']:.1f}s)"
-            )
-        self.signals.rules_learned.emit("\n".join(lines))
-
-    def _on_rules_learned(self, text: str):
-        self._refresh_table()
-        self.autosave("after recording")
-        if text:
-            self._set_status(f"Learned {text.count('Rule ')} rule(s). Press Play / Start (F8) to run.")
-            self.statusBar().setToolTip(text)
+    @staticmethod
+    def _find_matching_rule(
+        img,
+        rules: list[dict],
+        last_fire: list[float],
+        now: float,
+        threshold: float,
+        skip_idx: int | None = None,
+        prefer_start: int = 0,
+    ) -> tuple[int | None, dict | None, float]:
+        """Scan rules starting from prefer_start; returns (rule_idx, match_res, best_score)."""
+        n = len(rules)
+        if n == 0 or img is None:
+            return None, None, 0.0
+        best_score = 0.0
+        for offset in range(n):
+            i = (prefer_start + offset) % n
+            if skip_idx is not None and n > 1 and i == skip_idx:
+                continue
+            if now - last_fire[i] < rules[i]["cooldown"]:
+                continue
+            trig = rules[i]["trigger"]
+            res = locate_in_region(img, trig["region"], trig["template"], threshold=threshold)
+            best_score = max(best_score, float(res.get("score", 0.0)))
+            if res.get("found"):
+                return i, res, best_score
+        return None, None, best_score
 
     def _watch_loop(
         self,
@@ -2490,60 +2191,142 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         actions: list[dict],
         speed: float,
         resolve_child: bool,
-        llm_url: str,
-        llm_model: str,
+        threshold: float,
+        repeat_normal_after_smart: bool,
         run_id: int,
         run_stop: threading.Event,
     ):
-        rules = self.build_rules(actions)
+        leading_normals, rules = self.build_rules(actions)
+        if not rules:
+            if run_id == self._play_run_id:
+                self.is_playing = False
+            self.signals.playback_finished.emit(run_id)
+            return
+
         last_fire = [0.0] * len(rules)
+        active_rule_idx: int | None = None
+        active_normals: list[dict] = list(leading_normals)
+        normal_step_idx = 0
         fired = 0
         last_diag = 0.0
-        self.signals.hud_changed.emit("RUNNING", f"Watching {len(rules)} rule(s)")
-        self.signals.status_changed.emit(f"Watch mode: {len(rules)} rule(s) active — press F8 to stop.")
+        last_scan = 0.0
+
+        self.signals.hud_changed.emit("RUNNING", f"Watching {len(rules)} Smart rule(s)")
+        self.signals.status_changed.emit(
+            f"Smart Watch: {len(rules)} Smart trigger(s) active — press F8 to stop."
+        )
+
+        def fire_rule(rule_i: int, match_res: dict):
+            nonlocal active_rule_idx, active_normals, normal_step_idx, fired
+            trig = rules[rule_i]["trigger"]
+            Win32Backend.send_click(hwnd, match_res["x"], match_res["y"], "left", False, resolve_child)
+            last_fire[rule_i] = time.monotonic()
+            fired += 1
+            label = trig.get("target_prompt") or f"Smart #{rule_i + 1}"
+            self.signals.hud_changed.emit("RUNNING", f"{label} fired | total {fired}")
+            self.signals.status_changed.emit(
+                f"Smart #{rule_i + 1} '{label}' clicked ({match_res['x']}, {match_res['y']}) [{match_res.get('reason', '')}]"
+            )
+            self._interruptible_sleep(
+                max(0.005, trig.get("delay_ms", 100) / 1000.0 / speed), run_stop
+            )
+            if run_stop.is_set():
+                return
+            follow_ups = rules[rule_i]["then"]
+            if follow_ups:
+                if repeat_normal_after_smart:
+                    active_rule_idx = rule_i
+                    active_normals = follow_ups
+                    normal_step_idx = 0
+                else:
+                    for act in follow_ups:
+                        if run_stop.is_set():
+                            break
+                        self._run_simple_action(hwnd, act, resolve_child)
+                        self._interruptible_sleep(
+                            max(0.005, act.get("delay_ms", 100) / 1000.0 / speed), run_stop
+                        )
+                    active_rule_idx = None
+                    active_normals = list(leading_normals)
+                    normal_step_idx = 0
+            else:
+                active_rule_idx = None
+                active_normals = list(leading_normals)
+                normal_step_idx = 0
+
         while not run_stop.is_set():
             if not Win32Backend.is_valid_window(hwnd):
                 self.signals.status_changed.emit("Target window closed. Watch stopped.")
                 break
-            img = Win32Backend.capture_window_image(hwnd)  # one capture shared by all rules
+
             now = time.monotonic()
-            best_score = 0.0
-            if img is not None:
-                for i, rule in enumerate(rules):
-                    if run_stop.is_set():
-                        break
-                    if now - last_fire[i] < rule["cooldown"]:
-                        continue
-                    trig = rule["trigger"]
-                    res = locate_in_region(
-                        img, trig["region"], trig["template"], trig.get("target_prompt", ""),
-                        llm_url, llm_model, verify_text=bool(trig.get("verify_text", True)),
+
+            if active_normals:
+                # Repeating normal clicks until another Smart Click appears (reset!)
+                prefer = ((active_rule_idx + 1) % len(rules)) if active_rule_idx is not None else 0
+                best_score = 0.0
+                if now - last_scan >= 0.15:
+                    last_scan = now
+                    img = Win32Backend.capture_window_image(hwnd)
+                    hit_i, hit_res, best_score = self._find_matching_rule(
+                        img, rules, last_fire, now, threshold,
+                        skip_idx=active_rule_idx, prefer_start=prefer,
                     )
-                    best_score = max(best_score, float(res.get("score", 0.0)))
-                    if not res.get("found") or run_stop.is_set():
+                    if hit_i is not None and not run_stop.is_set():
+                        fire_rule(hit_i, hit_res)
                         continue
-                    Win32Backend.send_click(hwnd, res["x"], res["y"], "left", False, resolve_child)
-                    last_fire[i] = time.monotonic()
-                    fired += 1
-                    self.signals.hud_changed.emit("RUNNING", f"Rule {i + 1} fired | total {fired}")
-                    self.signals.status_changed.emit(
-                        f"Rule {i + 1} clicked ({res['x']}, {res['y']}) [{res.get('reason', '')}]"
-                    )
-                    self._interruptible_sleep(max(0.005, trig.get("delay_ms", 100) / 1000.0 / speed), run_stop)
-                    for act in rule["then"]:
-                        if run_stop.is_set():
-                            break
-                        self._run_simple_action(hwnd, act, resolve_child)
-                        self._interruptible_sleep(max(0.005, act.get("delay_ms", 100) / 1000.0 / speed), run_stop)
-                if now - last_diag >= 1.5 and not run_stop.is_set():
+
+                act = active_normals[normal_step_idx]
+                normal_step_idx = (normal_step_idx + 1) % len(active_normals)
+                self._run_simple_action(hwnd, act, resolve_child)
+
+                src_lbl = f"after Smart #{active_rule_idx + 1}" if active_rule_idx is not None else "before Smart #1"
+                if now - last_diag >= 1.2 and not run_stop.is_set():
                     last_diag = now
+                    self.signals.hud_changed.emit("RUNNING", f"Normal loop ({src_lbl}) | {fired}")
                     self.signals.status_changed.emit(
-                        f"Watch mode ({len(rules)} rule(s), fired {fired}) — best match: {best_score:.2f} (F8 to stop)"
+                        f"Looping normal clicks ({src_lbl}), waiting for next Smart Click — best: {best_score:.2f}"
                     )
-            elif now - last_diag >= 1.5 and not run_stop.is_set():
-                last_diag = now
-                self.signals.status_changed.emit("Watch mode: window capture failed (minimized?).")
-            self._interruptible_sleep(0.25, run_stop)
+
+                delay_sec = max(0.02, (act.get("delay_ms", 100) / 1000.0) / speed)
+                if delay_sec <= 0.35:
+                    self._interruptible_sleep(delay_sec, run_stop)
+                else:
+                    # Break long normal-click delays early if another Smart Click appears
+                    end = time.monotonic() + delay_sec
+                    while not run_stop.is_set() and time.monotonic() < end:
+                        self._interruptible_sleep(min(0.20, max(0.0, end - time.monotonic())), run_stop)
+                        if run_stop.is_set() or time.monotonic() >= end:
+                            break
+                        t_now = time.monotonic()
+                        last_scan = t_now
+                        img = Win32Backend.capture_window_image(hwnd)
+                        hit_i, hit_res, _ = self._find_matching_rule(
+                            img, rules, last_fire, t_now, threshold,
+                            skip_idx=active_rule_idx, prefer_start=prefer,
+                        )
+                        if hit_i is not None and not run_stop.is_set():
+                            fire_rule(hit_i, hit_res)
+                            break
+            else:
+                img = Win32Backend.capture_window_image(hwnd)
+                if img is not None:
+                    hit_i, hit_res, best_score = self._find_matching_rule(
+                        img, rules, last_fire, now, threshold, skip_idx=None, prefer_start=0
+                    )
+                    if hit_i is not None and not run_stop.is_set():
+                        fire_rule(hit_i, hit_res)
+                        continue
+                    if now - last_diag >= 1.5 and not run_stop.is_set():
+                        last_diag = now
+                        self.signals.status_changed.emit(
+                            f"Smart Watch ({len(rules)} rule(s), fired {fired}) — best match: {best_score:.2f} (F8 to stop)"
+                        )
+                elif now - last_diag >= 1.5 and not run_stop.is_set():
+                    last_diag = now
+                    self.signals.status_changed.emit("Smart Watch: window capture failed (minimized?).")
+                self._interruptible_sleep(0.20, run_stop)
+
         if run_id == self._play_run_id:
             self.is_playing = False
         self.signals.playback_finished.emit(run_id)
@@ -2568,7 +2351,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         if run_id != self._play_run_id:
             return
         self.is_playing = False
-        self.play_btn.setText("Play / Start (F8)")
+        self.play_btn.setText("Play (F8)")
         if "closed" not in self.statusBar().currentMessage().lower():
             self._set_status("Playback complete.")
         self._sync_hud("IDLE", f"Done | Actions: {len(self.actions)}")
@@ -2600,7 +2383,6 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         self.record_stop_event.set()
         self.hotkey_stop_event.set()
         self.hud.close()
-        self.gemma.stop()
         event.accept()
 
 

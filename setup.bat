@@ -21,19 +21,15 @@ if "%PY_CMD%"=="" (
 )
 
 if not exist "venv\Scripts\python.exe" (
-    echo [1/3] Creating virtual environment...
+    echo [1/2] Creating virtual environment...
     %PY_CMD% -m venv venv || (echo [ERROR] venv failed & pause & exit /b 1)
 ) else (
-    echo [1/3] Reusing existing venv\
+    echo [1/2] Reusing existing venv\
 )
 
-echo [2/3] Installing dependencies...
+echo [2/2] Installing dependencies...
 call "venv\Scripts\python.exe" -m pip install --upgrade pip --quiet
 call "venv\Scripts\python.exe" -m pip install -r requirements.txt || (echo [ERROR] pip failed & pause & exit /b 1)
-
-echo [3/3] Checking llama-server and Gemma model...
-dir /s /b "exe\llama-server.exe" >nul 2>&1 && (echo   [OK] llama-server.exe found) || echo   [WARN] Put llama.cpp release in exe\
-if exist "model\*.gguf" (echo   [OK] GGUF models in model\) else echo   [WARN] Put Gemma 4 GGUF + mmproj in model\
 
 echo.
 echo Setup complete. Run run.bat (or run_background.vbs).

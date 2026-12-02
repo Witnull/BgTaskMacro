@@ -2,17 +2,14 @@
 
 # Background Task Automator
 
-**Window-bound macro recorder and rule-based auto-clicker for Windows, powered by a local vision LLM.**
+**Lightweight, window-bound macro recorder and visual Smart Auto-Clicker for Windows — powered by pure OpenCV (no LLM required).**
 
-Records what you do, learns *which buttons mattered*, and keeps clicking them in the background, without taking over your mouse.
+Records what you do, detects buttons visually in milliseconds, and keeps clicking in the background without taking over your mouse.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)
 ![UI](https://img.shields.io/badge/UI-PyQt6-41CD52)
-![Vision](https://img.shields.io/badge/vision-Gemma%204%20via%20llama.cpp-orange)
-![Runs](https://img.shields.io/badge/CUDA-12.4-success)
-
-<img src="assets/UI.png" alt="Background Task Automator main window with the floating HUD" width="860"/>
+![Vision](https://img.shields.io/badge/vision-OpenCV-5C3EE8)
 
 </div>
 
@@ -20,48 +17,33 @@ Records what you do, learns *which buttons mattered*, and keeps clicking them in
 
 ## Why this exists
 
-Classic macro tools (TinyTask, AutoHotkey recordings) replay *coordinates*. That breaks the moment a button moves, a popup appears, or a screen is not ready yet, and it hijacks your cursor while it runs.
+Classic macro tools (TinyTask, AutoHotkey recordings) replay blind coordinates and hijack your mouse cursor.
 
-This project takes a different approach:
+This tool takes a different approach:
 
 | Problem with classic macros | How this tool handles it |
 |---|---|
-| Hijacks the real mouse and keyboard | Sends Win32 messages straight to the target window, so **your cursor stays free** |
-| Replays blindly at fixed coordinates | Clicks **only when the recorded button is actually visible** in its region |
-| Breaks when the background changes (games, video) | Matches on button core and edge gradients, not the surrounding pixels |
-| Fires on dimmed or covered buttons (modals, overlays) | **Overlay/dim rejection** plus an LLM "is this active?" check |
-| Cannot tell a button from a blank click | Local vision LLM classifies each recorded click as *button / icon / blank* |
-| One-shot playback | **Watch mode**: learned rules run indefinitely until you stop them |
+| Hijacks the real mouse and keyboard | Sends Win32 `PostMessageW` straight to the target window, so **your cursor stays free** |
+| Replays blindly at fixed coordinates | **Smart Click** only fires when the recorded button is actually visible in its region |
+| Breaks when the background changes (games, video) | Matches on button core, RGB color, and Sobel edge strokes — not surrounding pixels |
+| Fires on dimmed or covered buttons (modals, overlays) | Built-in **dim / overlay rejection** checks local brightness and contrast |
+| Heavy GPU/LLM overhead | **Pure OpenCV** — instant startup, millisecond matching, zero LLM or API required |
+| Rigid one-shot playback | **Smart + Normal chaining**: repeat normal clicks infinitely after a Smart Click until the next Smart Click appears |
 
-Everything runs **locally**. No cloud API, no telemetry, no account.
+Everything runs **100% locally** with zero cloud APIs and zero external model servers.
 
 ---
 
 ## Features
 
-- **Background execution.** Win32 `PostMessageW` input targeted at a specific window handle (HWND), with automatic child-control resolution.
-- **TinyTask-style recording.** `F9` records clicks and keys inside the chosen window. Each left click also stores a small button crop plus a watch region.
-- **Learns rules from your recording.** Gemma 4 labels each button (for example *Skip*, *Confirm*, *Tap to close*), detects whether it has text or is icon-only, and turns blank-area clicks into sequential follow-up steps.
-- **Watch mode (indefinite).** Each rule says "when *button X* appears in its region, click it, then replay what you did next", with a cooldown derived from your original timing.
-- **Robust visual matching.** A multi-stage OpenCV pipeline with LLM verification (see [How matching works](#how-matching-works)).
-- **Handles hard UI cases.** Borderless text buttons, icon-only buttons, changing game backgrounds, and dimmed buttons behind overlays.
-- **Local Gemma 4 vision server.** Auto-launches `llama-server` with the vision projector and speculative-decoding draft model, and reuses a server that is already running.
-- **Run history with simple CRUD.** Every run is auto-saved. Load, rename, delete, or promote a run to an official macro.
-- **Floating HUD.** A compact always-on-top status overlay with Play/Stop and Record controls.
-- **Editable action table.** Inline editing, duplicate, copy/paste (JSON-compatible), reorder, and delete.
-
----
-
-## Screenshot walkthrough
-
-The screenshot above shows the main window while a learned macro runs in watch mode:
-
-1. **Target Window.** Pick any open window by title. It is bound by HWND, so it can stay in the background.
-2. **Macro Controls.** Record, Stop, repeat count, speed, *Record clicks as Smart Click*, *Watch mode*, *Show HUD*, the **Runs…** history dialog, and Load/Save JSON.
-3. **Vision Locator.** Endpoint and model name of the local llama.cpp server (defaults to Gemma 4).
-4. **Add Action.** Manual action builder with point picking (`F6`).
-5. **Action Sequence.** Learned **Smart Click** rows show the label the LLM assigned and the size of the watch region.
-6. **HUD (right).** Live state, for example `Rule 13 fired | total 17`.
+- **Background execution.** Win32 `PostMessageW` input targeted at a specific window handle (HWND), with optional child-control resolution.
+- **TinyTask-style recording (`F9`).** Captures clicks and keys inside the chosen window with original timing. Left clicks store a small button crop and watch region; flat/blank areas automatically convert to normal `Left Click`s.
+- **No-LLM Smart Clicks.** Pure OpenCV visual matching (full grayscale, inner-core + Sobel edge, RGB + edge, and stroke matching) with automatic dim/overlay rejection.
+- **Smart + Normal click chaining (`Smart → Normal (loop) → Smart → repeat`).** Combine Smart Clicks and normal clicks freely: when a Smart Click fires, any normal clicks/keys placed after it loop continuously until another Smart Click appears, which resets the loop and clicks the new trigger.
+- **Drag-and-drop action ordering.** Reorder single or multiple rows by dragging them in the action table, convert rows between `Smart Click` and `Left Click`, and double-click cells to edit labels, coordinates, keys, or delays inline.
+- **Simplified UI & compact Settings.** Clean main window with a small `Settings` dialog for Repeat count, Speed, Smart match threshold, Normal-loop toggle, child-control resolution, and HUD visibility.
+- **Floating HUD.** Compact always-on-top status overlay with Play/Stop (`F8`) and Record (`F9`) controls.
+- **Smart run history (`Runs…`).** Keeps the newest **3** auto-saved runs in `autosaves/` (and skips auto-saving when a loaded macro is run without changes), plus unlimited official macros in `saved_macros/`.
 
 ---
 
@@ -70,90 +52,73 @@ The screenshot above shows the main window while a learned macro runs in watch m
 ```mermaid
 flowchart LR
     subgraph UI["PyQt6 UI"]
-        A[Main window / action table]
+        A[Main window & drag-drop table]
+        S[Compact Settings dialog]
         H[Floating HUD]
         R[Runs dialog - CRUD]
     end
 
     subgraph Core["Automation core"]
         REC[Recorder - GetAsyncKeyState polling]
-        RULES[Rule builder]
-        WATCH[Watch loop]
+        RULES[Rule builder - Smart + Normal groups]
+        WATCH[Smart Watch / Playback loop]
         BE[Win32 backend - PostMessage / PrintWindow]
     end
 
-    subgraph Vision["Vision pipeline"]
-        TM[OpenCV template matching]
+    subgraph Vision["Pure OpenCV pipeline"]
+        TM[Multi-stage template + Sobel + RGB matching]
         DIM[Dim / overlay rejection]
-        LLM[Gemma 4 via llama-server]
     end
 
     A --> REC --> RULES --> WATCH
-    WATCH --> BE
-    BE -->|window capture| TM --> DIM --> LLM
-    LLM -->|verified hit| BE
-    RULES -->|classify + label| LLM
+    A --> S
     A --> R
+    A --> H
+    WATCH --> BE
+    BE -->|window capture| TM --> DIM -->|hit| BE
 ```
-
-**Runtime flow**
-
-1. **Record.** Clicks and keys are captured with their timing. Each left click stores a button crop and a watch region.
-2. **Learn.** After you stop, Gemma classifies each crop (button / icon / blank), labels it, and sets `verify_text`.
-3. **Build rules.** Each Smart Click becomes a *trigger*. The actions that follow it (until the next trigger) become its *follow-ups*.
-4. **Watch.** One background capture per cycle is shared by all rules. A rule fires only when its button is found, verified, and off cooldown.
 
 ---
 
-## How matching works
+## How Smart matching works
 
-Template matching alone either misses things or misfires, so detection is layered and strict.
+Detection runs purely on CPU with OpenCV in a few milliseconds per frame:
 
 ```
 Window capture (PrintWindow, mss fallback)
         |
         v
-Crop to the recorded region only  (~340x220 px, not the whole window)
+Crop to the recorded region (~340x220 px around the button)
         |
         v
-1. Full grayscale match          --> accept on a strong score
-2. Inner-core gray + Sobel edge  --> both must agree at the same location
-3. Icon-only: color + edge       --> for textless, full-icon buttons
-4. Borderless text: edge stroke  --> must be verified by the LLM
+1. Full grayscale match          --> accept on strong score (>= threshold)
+2. Inner-core gray + Sobel edge  --> both must agree within 4 px
+3. Color RGB + Sobel edge        --> handles icons & colored buttons on moving BG
+4. High-confidence edge stroke   --> handles borderless text on changing BG
         |
         v
-Dim / overlay guard    reject if contrast or brightness collapsed
-        |
-        v
-LLM verification (text buttons)  "Is this active, and does it say <label>?"
+Dim / overlay guard              --> reject if local contrast or brightness collapsed
         |
         v
 Click the matched center
 ```
 
-Design choices:
-
-- **Region-only matching.** The detector never looks at the full window, which makes it fast and less prone to false positives.
-- **Core-based matching.** The inner ~65% of the button is matched, so changing scenery around the edges does not break detection.
-- **Dim guard.** Normalized correlation ignores brightness. A button dimmed by a modal still correlates highly, so contrast and mean intensity are checked explicitly.
-- **Text vs icon.** Text buttons get LLM label verification. Icon-only buttons rely on color and edge agreement.
-- **LLM as verifier.** A ~4B vision model is unreliable at pixel-accurate grounding but good at reading labels. It is used to classify, label, and verify, not to localize.
-
 ---
 
-## Local vision model
+## Smart + Normal click chaining
 
-The app starts and manages `llama-server` itself:
+In **Smart Watch** mode, the order of rows in your table defines the flow (drag and drop rows to rearrange at any time):
 
-| Component | File (in `model/`) |
-|---|---|
-| Main model | `gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` |
-| Vision projector | `gemma-4-E4B-it-QAT-mmproj-BF16.gguf` |
-| Speculative draft (MTP) | `mtp-gemma-4-E4B-it-Q8_0.gguf` |
+```
+1. Smart Click  'Start'      <- watches until 'Start' appears, then clicks it
+2.   ↳ Left Click ↻          <- repeats infinitely while waiting for the next Smart Click
+3. Smart Click  'Confirm'    <- as soon as 'Confirm' appears, resets the loop and clicks it
+                                (then repeats the cycle)
+```
 
-Launch settings: full GPU offload, flash attention, `q8_0` KV cache, single slot, reasoning off, prompt-cache reuse, and bounded image-token budgets. If a server already answers on `127.0.0.1:8080`, it is reused.
-
-Typical inference cost with Gemma 4 E4B QAT on a consumer NVIDIA GPU: roughly **0.5 to 1.3 s** for a full-window query. Region-only template matching takes **milliseconds**, and the LLM is only consulted for labeling and verification.
+- **All Smart Clicks (no normal clicks):** every Smart Click watches its region and fires whenever it appears (with cooldown).
+- **Smart + Normal mix:** normal clicks/keys placed after a Smart Click loop until another Smart Click appears (configurable in `Settings`).
+- **Normal clicks only:** runs sequentially using the `Repeat` count (`0 = infinite`) and `Speed` from `Settings`.
 
 ---
 
@@ -163,7 +128,6 @@ Typical inference cost with Gemma 4 E4B QAT on a consumer NVIDIA GPU: roughly **
 
 - Windows 10 / 11
 - Python 3.10+
-- An NVIDIA GPU is recommended (a CUDA build of llama.cpp is expected in `exe/`). CPU also works but is slower.
 
 ### Install
 
@@ -171,14 +135,7 @@ Typical inference cost with Gemma 4 E4B QAT on a consumer NVIDIA GPU: roughly **
 setup.bat
 ```
 
-This creates `venv\`, installs `requirements.txt`, and checks for `llama-server.exe` and the GGUF models.
-
-### Add the model files
-
-```
-model/   Gemma 4 GGUF + mmproj (+ optional MTP draft)
-exe/     llama.cpp release containing llama-server.exe (e.g. llama-windows-x64-cuda12.4)
-```
+This creates `venv\` and installs `requirements.txt` (`PyQt6`, `pillow`, `mss`, `numpy`, `opencv-python`).
 
 ### Run
 
@@ -191,41 +148,36 @@ run_background.vbs      :: no console window
 
 ## Usage
 
-### Record and run an auto-clicker in about a minute
+### Quick start
 
-1. Select the target window and press **Refresh** if needed.
-2. Make sure **Record clicks as Smart Click** and **Watch mode** are checked.
-3. Press **F9**, then click the buttons you want to automate inside the target window. Press **F9** again to stop.
-4. Wait a moment while Gemma labels each button (the status bar shows *Learned N rule(s)*).
-5. Press **F8**. The tool now watches the window and clicks those buttons whenever they appear, until you press **F8** again.
+1. Select the target window (press **Refresh** if needed).
+2. Keep **Record Smart** and **Smart Watch** checked.
+3. Press **F9**, click the buttons you want to automate in the target window, and press **F9** again to stop.
+4. Drag rows to reorder or use **To Smart** / **To Normal** to build a `Smart → Normal → Smart` chain.
+5. Press **F8** to start/stop background execution.
 
 ### Hotkeys
 
 | Key | Action |
 |---|---|
 | `F6` | Pick a point (capture client coordinates) |
-| `F8` | Play / Stop (watch mode or sequential playback) |
+| `F8` | Play / Stop |
 | `F9` | Record / Stop recording |
 
 ### Action types
 
 | Type | Behavior |
 |---|---|
-| Left / Right / Middle / Double Click | Fixed-coordinate click via `PostMessage` |
+| Left / Right / Middle / Double Click | Fixed-coordinate click via `PostMessageW` |
 | Key Press | Virtual-key press (with `WM_CHAR` for printable keys) |
-| **Smart Click** | Click only when the recorded button is found in its region |
-| LLM Click | Describe a button in words, and Gemma locates it in the full window |
+| **Smart Click** | Visual OpenCV trigger — clicks only when the button appears in its region |
 
-### Run history (CRUD)
-
-Press **Runs…** to open the history dialog.
+### Run history (`Runs…`)
 
 | Folder | Purpose |
 |---|---|
-| `autosaves/` | Every run is auto-saved when recording ends and when playback starts (deduplicated, newest 100 kept) |
-| `saved_macros/` | Macros you saved officially |
-
-In the dialog you can **Load**, **Save as Official**, **Rename**, **Delete**, or **Delete All Auto**.
+| `autosaves/` | Auto-saved runs when recording stops or a modified macro starts (newest **3** kept; unchanged loaded runs are skipped) |
+| `saved_macros/` | Official macros you explicitly saved |
 
 ---
 
@@ -234,63 +186,33 @@ In the dialog you can **Load**, **Save as Official**, **Rename**, **Delete**, or
 ```
 BgTaskAutomator/
 ├── assets/                 README images
-│   └── UI.png
-├── autosaves/              auto-saved runs (git-ignored)
+├── autosaves/              auto-saved runs (max 3, git-ignored)
 ├── saved_macros/           official saved macros
-├── exe/                    llama.cpp binaries (git-ignored)
-├── model/                  Gemma 4 GGUF files (git-ignored)
-├── bg_task_automator.py    application (UI, recorder, vision, rules)
+├── bg_task_automator.py    application (UI, recorder, OpenCV vision, watch engine)
 ├── requirements.txt
-├── setup.bat               venv + dependency + model check
+├── setup.bat               venv + dependency setup
 ├── run.bat
 ├── run_background.vbs
 └── README.md
 ```
 
-### Main components in `bg_task_automator.py`
-
-| Component | Responsibility |
-|---|---|
-| `Win32Backend` | Window enumeration, `PrintWindow` capture (with `mss` fallback), `PostMessage` clicks and keys |
-| `GemmaServer` | Finds the model, mmproj and draft files, then launches and stops `llama-server` |
-| `match_template` | Multi-stage OpenCV matching with the dim/overlay guard |
-| `classify_button_with_llm`, `verify_button_with_llm` | Gemma 4 classification, labeling and verification |
-| `build_rules` and the watch loop | Turn a recording into trigger/follow-up rules and run them indefinitely |
-| `RunStore`, `RunsDialog` | Autosave and CRUD for runs and macros |
-| `MiniHUD` | Floating status overlay |
-
 ---
 
 ## Limitations
 
-- **Windows only.** It relies on Win32 and GDI APIs.
-- **Message-based input is not universal.** Some games and apps ignore `PostMessage` input (for example those using raw input or anti-cheat). Standard windows, many emulators, and most desktop apps work.
-- **Capture depends on the app.** `PrintWindow` can return black frames for some GPU-rendered windows. The tool falls back to screen-region capture, which needs the window to be visible and not covered.
-- **Matching is scale-sensitive.** If the target window is resized or the UI scale changes after recording, re-record the affected steps.
+- **Windows only.** Relies on Win32 and GDI APIs.
+- **Message-based input is not universal.** Some games/apps ignore `PostMessage` (raw input or anti-cheat). Standard desktop apps and many emulators work.
+- **Capture depends on the app.** If `PrintWindow` returns a black frame for GPU-rendered windows, the tool falls back to `mss` screen capture (which requires the window to remain visible).
+- **Scale-sensitive matching.** If the target window is resized after recording, re-record or use **To Smart** on the affected rows.
 
 ---
 
 ## Tech stack
 
-Python · PyQt6 · OpenCV · NumPy · Pillow · mss · httpx · Win32 API (`ctypes`) · llama.cpp · Gemma 4
+Python · PyQt6 · OpenCV · NumPy · Pillow · mss · Win32 API (`ctypes`)
 
----
-
-## Roadmap
-
-- [ ] Multi-scale template matching for resized windows
-- [ ] Per-rule enable/disable and priority in the UI
-- [ ] Conditions (for example "only if X is *not* visible") and rule chaining
-- [ ] Parallel windows run
 ---
 
 ## Acknowledgements
 
 - Inspired by [MerlinClicker](https://github.com/chienthan2vn/MerlinClicker) and TinyTask.
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) for local inference, and Google's Gemma models.
-
----
-
-<div align="center">
-<sub>A personal project, built for learning and experimentation.</sub>
-</div>
