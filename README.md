@@ -213,6 +213,14 @@ Python · PyQt6 · OpenCV · NumPy · Pillow · mss · Win32 API (`ctypes`)
 
 ---
 
+## To do
+
+- [ ] Multi-scale template matching for resized windows
+- [ ] Per-rule enable/disable and priority in the UI
+- [ ] Conditions (for example "only if X is *not* visible") and rule chaining
+- [ ] Parallel windows run
+---
+
 ## Acknowledgements
 
 - Inspired by [MerlinClicker](https://github.com/chienthan2vn/MerlinClicker) and TinyTask.

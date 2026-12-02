@@ -29,6 +29,28 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
 
+# =============================================================================
+# Easy Configuration Constants
+# =============================================================================
+SMART_CLICK_DEFAULT_DELAY_MS = 300   # default delay after a Smart Click (ms)
+NORMAL_CLICK_DEFAULT_DELAY_MS = 300  # default delay in Quick-Add for normal clicks (ms)
+DEFAULT_REPEAT = 0                   # 0 = infinite loop (sequential mode)
+DEFAULT_SPEED = "1.0x"               # playback speed multiplier
+MATCH_THRESHOLD = 0.80               # OpenCV Smart Click strictness (0.50 - 0.98)
+REPEAT_NORMAL_AFTER_SMART = True     # loop normal clicks until next Smart Click
+RESOLVE_CHILD_CONTROLS = True        # auto-resolve child HWND for clicks
+SHOW_HUD_ON_START = True             # show floating HUD on startup
+MAX_AUTOSAVES = 3                    # max auto-saved runs kept in autosaves/
+
+# Smart Click OpenCV region & timing tuning
+REGION_PAD_X = 170                   # half-width of watched region around click (px)
+REGION_PAD_Y = 110                   # half-height of watched region around click (px)
+TEMPLATE_HALF_W = 56                 # half-width of button reference crop (px)
+TEMPLATE_HALF_H = 36                 # half-height of button reference crop (px)
+SMART_MIN_COOLDOWN_SEC = 0.8         # minimum cooldown before same Smart Click re-fires
+SMART_WATCH_POLL_SEC = 0.20          # watch-mode scan interval when idle (sec)
+SMART_NORMAL_SCAN_SEC = 0.15         # scan interval for next Smart Click during normal loop (sec)
+
 try:
     from PIL import Image
 except ImportError:
@@ -447,12 +469,6 @@ class Win32Backend:
         return True
 
 
-REGION_PAD_X = 170  # half-width of watched region around recorded click (client px)
-REGION_PAD_Y = 110
-TEMPLATE_HALF_W = 56  # half-size of the reference button crop
-TEMPLATE_HALF_H = 36
-
-
 def _jpeg_b64(img, quality: int = 85) -> str:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality)
@@ -484,7 +500,6 @@ def make_smart_fields(img, x: int, y: int) -> dict:
 
 
 _TPL_CACHE: dict = {}
-MATCH_THRESHOLD = 0.80
 
 
 def _sobel_mag(gray: np.ndarray) -> np.ndarray:
@@ -642,7 +657,7 @@ class RunStore:
 
     AUTO_DIR = ROOT_DIR / "autosaves"
     SAVED_DIR = ROOT_DIR / "saved_macros"
-    MAX_AUTOSAVES = 3
+    MAX_AUTOSAVES = MAX_AUTOSAVES
 
     @classmethod
     def _dir(cls, official: bool) -> Path:
@@ -1123,12 +1138,12 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
         # Compact settings state (edited via SettingsDialog)
         self.settings = {
-            "repeat": 0,
-            "speed": "1.0x",
+            "repeat": DEFAULT_REPEAT,
+            "speed": DEFAULT_SPEED,
             "match_threshold": MATCH_THRESHOLD,
-            "repeat_normal_after_smart": True,
-            "resolve_child": True,
-            "show_hud": True,
+            "repeat_normal_after_smart": REPEAT_NORMAL_AFTER_SMART,
+            "resolve_child": RESOLVE_CHILD_CONTROLS,
+            "show_hud": SHOW_HUD_ON_START,
         }
 
         self.is_playing = False
@@ -1279,7 +1294,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         add_row.addWidget(self.key_edit)
 
         add_row.addWidget(QLabel("Delay:"))
-        self.delay_edit = QLineEdit("300")
+        self.delay_edit = QLineEdit(str(NORMAL_CLICK_DEFAULT_DELAY_MS))
         self.delay_edit.setFixedWidth(54)
         self.delay_edit.setToolTip("Delay after action (ms)")
         add_row.addWidget(self.delay_edit)
@@ -1371,6 +1386,12 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             w.setVisible(not is_key)
         for w in (self.key_lbl, self.key_edit):
             w.setVisible(is_key)
+        smart_def = str(SMART_CLICK_DEFAULT_DELAY_MS)
+        norm_def = str(NORMAL_CLICK_DEFAULT_DELAY_MS)
+        if atype == "Smart Click" and self.delay_edit.text().strip() == norm_def:
+            self.delay_edit.setText(smart_def)
+        elif atype != "Smart Click" and self.delay_edit.text().strip() == smart_def:
+            self.delay_edit.setText(norm_def)
 
     def open_settings_dialog(self):
         dlg = SettingsDialog(self, self.settings)
@@ -1673,6 +1694,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 if fields:
                     act["type"] = "Smart Click"
                     act.setdefault("target_prompt", f"Button #{r + 1}")
+                    act["delay_ms"] = SMART_CLICK_DEFAULT_DELAY_MS
                     act.update(fields)
                     n += 1
         self._refresh_table(rows)
@@ -1994,8 +2016,13 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
     def _append_recorded_action(self, action: dict):
         if self.actions:
-            self.actions[-1]["delay_ms"] = max(20, action["delay_ms"])
-        action["delay_ms"] = 100
+            if self.actions[-1]["type"] == "Smart Click":
+                self.actions[-1]["delay_ms"] = SMART_CLICK_DEFAULT_DELAY_MS
+            else:
+                self.actions[-1]["delay_ms"] = max(20, action["delay_ms"])
+        action["delay_ms"] = (
+            SMART_CLICK_DEFAULT_DELAY_MS if action["type"] == "Smart Click" else 100
+        )
         self.actions.append(action)
         self.signals.recorded_action.emit()
 
@@ -2153,8 +2180,8 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 else:
                     leading_normals.append(act)
         for rule in rules:
-            trig_ms = rule["trigger"].get("delay_ms", 100)
-            rule["cooldown"] = max(0.8, trig_ms / 1000.0)
+            trig_ms = rule["trigger"].get("delay_ms", SMART_CLICK_DEFAULT_DELAY_MS)
+            rule["cooldown"] = max(SMART_MIN_COOLDOWN_SEC, trig_ms / 1000.0)
         return leading_normals, rules
 
     @staticmethod
@@ -2265,7 +2292,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 # Repeating normal clicks until another Smart Click appears (reset!)
                 prefer = ((active_rule_idx + 1) % len(rules)) if active_rule_idx is not None else 0
                 best_score = 0.0
-                if now - last_scan >= 0.15:
+                if now - last_scan >= SMART_NORMAL_SCAN_SEC:
                     last_scan = now
                     img = Win32Backend.capture_window_image(hwnd)
                     hit_i, hit_res, best_score = self._find_matching_rule(
@@ -2325,7 +2352,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 elif now - last_diag >= 1.5 and not run_stop.is_set():
                     last_diag = now
                     self.signals.status_changed.emit("Smart Watch: window capture failed (minimized?).")
-                self._interruptible_sleep(0.20, run_stop)
+                self._interruptible_sleep(SMART_WATCH_POLL_SEC, run_stop)
 
         if run_id == self._play_run_id:
             self.is_playing = False
