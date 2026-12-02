@@ -40,9 +40,10 @@ Everything runs **100% locally** with zero cloud APIs and zero external model se
 
 - **Background execution.** Win32 `PostMessageW` input targeted at a specific window handle (HWND), with optional child-control resolution.
 - **TinyTask-style recording (`F9`).** Captures clicks and keys inside the chosen window with original timing. Left clicks store a small button crop and watch region; flat/blank areas automatically convert to normal `Left Click`s.
-- **No-LLM Smart Clicks.** Pure OpenCV visual matching (full grayscale, inner-core + Sobel edge, RGB + edge, and stroke matching) with automatic dim/overlay rejection.
+- **No-LLM Smart Clicks (multi-scale).** Pure OpenCV visual matching (grayscale, inner-core + Sobel edge, RGB + edge, stroke matching) with dim/overlay rejection and automatic scaling for resized windows.
 - **Smart + Normal click chaining (`Smart → Normal (loop) → Smart → repeat`).** Combine Smart Clicks and normal clicks freely: when a Smart Click fires, any normal clicks/keys placed after it loop continuously until another Smart Click appears, which resets the loop and clicks the new trigger.
-- **Drag-and-drop action ordering.** Reorder single or multiple rows by dragging them in the action table, convert rows between `Smart Click` and `Left Click`, and double-click cells to edit labels, coordinates, keys, or delays inline.
+- **Per-rule enable/disable, priority & conditions.** Toggle any row on/off via its checkbox, drag-and-drop rows to set priority, and right-click any Smart Click to attach `unless` (only if NOT visible) or `if` (only if IS visible) guard conditions.
+- **Parallel windows run.** Click `+` in the top tab bar to bind and run multiple windows simultaneously in the background, with a `Stop All` control when 2+ sessions are active.
 - **Simplified UI & compact Settings.** Clean main window with a small `Settings` dialog for Repeat count, Speed, Smart match threshold, Normal-loop toggle, child-control resolution, and HUD visibility.
 - **Floating HUD.** Compact always-on-top status overlay with Play/Stop (`F8`) and Record (`F9`) controls.
 - **Smart run history (`Runs…`).** Keeps the newest **3** auto-saved runs in `autosaves/` (and skips auto-saving when a loaded macro is run without changes), plus unlimited official macros in `saved_macros/`.
@@ -205,7 +206,6 @@ BgTaskAutomator/
 - **Windows only.** Relies on Win32 and GDI APIs.
 - **Message-based input is not universal.** Some games/apps ignore `PostMessage` (raw input or anti-cheat). Standard desktop apps and many emulators work.
 - **Capture depends on the app.** If `PrintWindow` returns a black frame for GPU-rendered windows, the tool falls back to `mss` screen capture (which requires the window to remain visible).
-- **Scale-sensitive matching.** If the target window is resized after recording, re-record or use **To Smart** on the affected rows.
 
 ---
 
@@ -217,10 +217,10 @@ Python · PyQt6 · OpenCV · NumPy · Pillow · mss · Win32 API (`ctypes`)
 
 ## To do
 
-- [ ] Multi-scale template matching for resized windows
-- [ ] Per-rule enable/disable and priority in the UI
-- [ ] Conditions (for example "only if X is *not* visible") and rule chaining
-- [ ] Parallel windows run
+- [x] Multi-scale template matching for resized windows
+- [x] Per-rule enable/disable and priority in the UI
+- [x] Conditions (for example "only if X is *not* visible") and rule chaining
+- [x] Parallel windows run
 ---
 
 ## Acknowledgements

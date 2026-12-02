@@ -50,6 +50,8 @@ TEMPLATE_HALF_H = 36                 # half-height of button reference crop (px)
 SMART_MIN_COOLDOWN_SEC = 0.8         # minimum cooldown before same Smart Click re-fires
 SMART_WATCH_POLL_SEC = 0.20          # watch-mode scan interval when idle (sec)
 SMART_NORMAL_SCAN_SEC = 0.15         # scan interval for next Smart Click during normal loop (sec)
+MULTI_SCALE_ENABLED = True           # auto-scale Smart Click templates for resized windows
+MULTI_SCALE_FACTORS = (1.0, 0.92, 1.08)  # extra scale factors tried around window ratio
 
 try:
     from PIL import Image
@@ -93,6 +95,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -496,7 +499,7 @@ def make_smart_fields(img, x: int, y: int) -> dict:
         min(w, x + REGION_PAD_X),
         min(h, y + REGION_PAD_Y),
     ]
-    return {"region": region, "template": _jpeg_b64(tpl)}
+    return {"region": region, "template": _jpeg_b64(tpl), "rec_size": [w, h]}
 
 
 _TPL_CACHE: dict = {}
@@ -529,16 +532,23 @@ def _is_dimmed_patch(hay: np.ndarray, x: int, y: int, w: int, h: int, ref_mean: 
 
 
 def match_template(
-    crop, origin: tuple, template_b64: str, threshold: float = MATCH_THRESHOLD
+    crop, origin: tuple, template_b64: str, threshold: float = MATCH_THRESHOLD, scale: float = 1.0
 ) -> dict:
     """
     Pure OpenCV visual matcher (no LLM): locates a recorded UI button inside a region crop.
-    Combines full grayscale, inner-core grayscale + Sobel edge, RGB + Sobel edge,
-    high-confidence stroke match, and a dim/overlay guard.
+    Supports multi-scale resizing (for resized target windows), full grayscale, inner-core
+    grayscale + Sobel edge, RGB + Sobel edge, high-confidence stroke match, and dim/overlay guard.
     """
-    cached = _TPL_CACHE.get(template_b64)
+    scale_key = round(max(0.4, min(2.5, float(scale))), 3)
+    cache_key = (template_b64, scale_key)
+    cached = _TPL_CACHE.get(cache_key)
     if cached is None:
         tpl_rgb = np.asarray(Image.open(io.BytesIO(base64.b64decode(template_b64))).convert("RGB"))
+        if abs(scale_key - 1.0) > 0.015:
+            nh = max(8, int(round(tpl_rgb.shape[0] * scale_key)))
+            nw = max(8, int(round(tpl_rgb.shape[1] * scale_key)))
+            interp = cv2.INTER_AREA if scale_key < 1.0 else cv2.INTER_LINEAR
+            tpl_rgb = cv2.resize(tpl_rgb, (nw, nh), interpolation=interp)
         tpl = cv2.cvtColor(tpl_rgb, cv2.COLOR_RGB2GRAY)
         th, tw = tpl.shape
         mx, my = max(2, int(tw * 0.175)), max(2, int(th * 0.175))
@@ -547,7 +557,7 @@ def match_template(
         core_grad = _sobel_mag(core)
         core_std = float(np.std(core))
         core_mean = float(np.mean(core))
-        _TPL_CACHE[template_b64] = (tpl, core, core_rgb, core_grad, core_mean, core_std, mx, my)
+        _TPL_CACHE[cache_key] = (tpl, core, core_rgb, core_grad, core_mean, core_std, mx, my)
     else:
         tpl, core, core_rgb, core_grad, core_mean, core_std, mx, my = cached
 
@@ -635,21 +645,49 @@ def locate_in_region(
     region: list,
     template_b64: str,
     threshold: float = MATCH_THRESHOLD,
+    rec_size: list | tuple | None = None,
 ) -> dict:
     """
-    Pure OpenCV region-only button locator (zero LLM, millisecond latency).
+    Pure OpenCV region-only button locator with automatic multi-scale support
+    when the target window has been resized since recording.
     """
     if cv2 is None or np is None or Image is None:
         return {"found": False, "x": 0, "y": 0, "score": 0.0, "reason": "OpenCV/Pillow unavailable"}
     if img is None:
         return {"found": False, "x": 0, "y": 0, "score": 0.0, "reason": "Capture failed"}
     W, H = img.size
-    l, t, r, b = (int(v) for v in region)
-    l, t, r, b = max(0, l), max(0, t), min(W, r), min(H, b)
-    if r - l < 8 or b - t < 8:
+    l, t, r, b = (float(v) for v in region)
+    base_scale = 1.0
+    if MULTI_SCALE_ENABLED and rec_size and len(rec_size) == 2 and rec_size[0] > 0 and rec_size[1] > 0:
+        sx = W / float(rec_size[0])
+        sy = H / float(rec_size[1])
+        if abs(sx - 1.0) > 0.015 or abs(sy - 1.0) > 0.015:
+            l, r = l * sx, r * sx
+            t, b = t * sy, b * sy
+            base_scale = (sx + sy) / 2.0
+
+    li, ti, ri, bi = max(0, int(round(l))), max(0, int(round(t))), min(W, int(round(r))), min(H, int(round(b)))
+    if ri - li < 8 or bi - ti < 8:
         return {"found": False, "x": 0, "y": 0, "score": 0.0, "reason": "Region outside window"}
-    crop = img.crop((l, t, r, b))
-    return match_template(crop, (l, t), template_b64, threshold=threshold)
+    crop = img.crop((li, ti, ri, bi))
+
+    scales = [base_scale]
+    if MULTI_SCALE_ENABLED:
+        for f in MULTI_SCALE_FACTORS:
+            s = base_scale * f
+            if 0.45 <= s <= 2.2 and all(abs(s - prev) > 0.02 for prev in scales):
+                scales.append(s)
+
+    best_res = None
+    for s in scales:
+        res = match_template(crop, (li, ti), template_b64, threshold=threshold, scale=s)
+        if res.get("found"):
+            if abs(s - 1.0) > 0.015:
+                res["reason"] = f"{res.get('reason', '')} @{s:.2f}x"
+            return res
+        if best_res is None or float(res.get("score", 0.0)) > float(best_res.get("score", 0.0)):
+            best_res = res
+    return best_res or {"found": False, "x": 0, "y": 0, "score": 0.0, "reason": "no match"}
 
 
 class RunStore:
@@ -828,11 +866,32 @@ class WorkerSignals(QObject):
 
     status_changed = pyqtSignal(str)
     hud_changed = pyqtSignal(str, str)
+    session_status_changed = pyqtSignal(int, str)
+    session_hud_changed = pyqtSignal(int, str, str)
+    session_playback_finished = pyqtSignal(int, int)
     coords_updated = pyqtSignal(int, int)
     capture_finished = pyqtSignal()
     recorded_action = pyqtSignal()
-    playback_finished = pyqtSignal(int)
     hotkey_triggered = pyqtSignal(str)
+
+
+class WindowSession:
+    """Independent automation session bound to its own target window (enables parallel runs)."""
+
+    def __init__(self, session_id: int, name: str):
+        self.session_id = session_id
+        self.name = name
+        self.window_label: str = ""
+        self.actions: list[dict] = []
+        self.smart_rec: bool = True
+        self.watch_mode: bool = True
+        self.is_playing: bool = False
+        self.play_run_id: int = 0
+        self.stop_event = threading.Event()
+        self.last_autosave_sig: str | None = None
+        self.status_text: str = "Ready."
+        self.hud_state: str = "IDLE"
+        self.hud_progress: str = "Ready"
 
 
 class SettingsDialog(QDialog):
@@ -1132,9 +1191,14 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         self.setMinimumSize(620, 420)
 
         self.windows_map: dict[str, int] = {}
-        self.actions: list[dict] = []
         self.clipboard_actions: list[dict] = []
         self._updating_table = False
+        self._switching_session = False
+
+        # Parallel window sessions
+        self._next_session_id = 1
+        self.sessions: list[WindowSession] = [WindowSession(1, "Window 1")]
+        self.active_idx: int = 0
 
         # Compact settings state (edited via SettingsDialog)
         self.settings = {
@@ -1146,21 +1210,20 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             "show_hud": SHOW_HUD_ON_START,
         }
 
-        self.is_playing = False
         self.is_recording = False
         self.is_capturing = False
-        self._play_run_id = 0
-        self.stop_event = threading.Event()
         self.record_stop_event = threading.Event()
         self.hotkey_stop_event = threading.Event()
 
         self.signals = WorkerSignals()
         self.signals.status_changed.connect(self._set_status)
         self.signals.hud_changed.connect(self._sync_hud)
+        self.signals.session_status_changed.connect(self._on_session_status)
+        self.signals.session_hud_changed.connect(self._on_session_hud)
+        self.signals.session_playback_finished.connect(self._on_session_playback_finished)
         self.signals.coords_updated.connect(self._update_coords_ui)
         self.signals.capture_finished.connect(self._finish_capture)
         self.signals.recorded_action.connect(self._on_recorded_ui_update)
-        self.signals.playback_finished.connect(self._on_playback_finished)
         self.signals.hotkey_triggered.connect(self._on_hotkey)
 
         self._build_ui()
@@ -1174,6 +1237,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self.hud.show()
 
         self.refresh_windows()
+        self._refresh_session_tabs()
         self._sync_hud("IDLE", "Ready")
 
         if IS_WINDOWS:
@@ -1183,21 +1247,71 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 "Preview mode (non-Windows OS): Win32 background execution requires Windows 10/11."
             )
 
+    # --- Active session property shims ---
+    @property
+    def session(self) -> WindowSession:
+        return self.sessions[self.active_idx]
+
+    @property
+    def actions(self) -> list[dict]:
+        return self.session.actions
+
+    @actions.setter
+    def actions(self, value: list[dict]):
+        self.session.actions = value
+
+    @property
+    def is_playing(self) -> bool:
+        return self.session.is_playing
+
+    @is_playing.setter
+    def is_playing(self, value: bool):
+        self.session.is_playing = value
+
+    def _find_session(self, session_id: int) -> WindowSession | None:
+        return next((s for s in self.sessions if s.session_id == session_id), None)
+
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(10, 8, 10, 6)
+        main_layout.setContentsMargins(10, 6, 10, 6)
         main_layout.setSpacing(6)
+
+        # Row 0: Compact Parallel Window Session Tabs
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(4)
+        self.session_tabs = QTabBar()
+        self.session_tabs.setExpanding(False)
+        self.session_tabs.setTabsClosable(True)
+        self.session_tabs.setDrawBase(False)
+        self.session_tabs.addTab("Window 1")
+        self.session_tabs.currentChanged.connect(self._switch_session)
+        self.session_tabs.tabCloseRequested.connect(self._close_session)
+        tab_row.addWidget(self.session_tabs)
+
+        add_tab_btn = QPushButton("+")
+        add_tab_btn.setFixedSize(24, 22)
+        add_tab_btn.setToolTip("Add another window session (run multiple windows in parallel)")
+        add_tab_btn.clicked.connect(self.add_session)
+        tab_row.addWidget(add_tab_btn)
+
+        tab_row.addStretch()
+
+        self.stop_all_btn = QPushButton("Stop All")
+        self.stop_all_btn.setToolTip("Stop all running parallel window sessions")
+        self.stop_all_btn.clicked.connect(self.stop_all_sessions)
+        self.stop_all_btn.setVisible(False)
+        tab_row.addWidget(self.stop_all_btn)
+
+        main_layout.addLayout(tab_row)
 
         # Row 1: Target window + Settings + Runs
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
         top_row.addWidget(QLabel("Window:"))
         self.window_combo = QComboBox()
-        self.window_combo.currentIndexChanged.connect(
-            lambda _idx: self._sync_hud("IDLE", f"Actions: {len(self.actions)}")
-        )
+        self.window_combo.currentTextChanged.connect(self._on_window_changed)
         top_row.addWidget(self.window_combo, stretch=1)
 
         refresh_btn = QPushButton("Refresh")
@@ -1235,6 +1349,9 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             "Blank areas auto-convert to normal Left Clicks."
         )
         self.smart_rec_cb.setChecked(True)
+        self.smart_rec_cb.stateChanged.connect(
+            lambda _s: setattr(self.session, "smart_rec", self.smart_rec_cb.isChecked())
+        )
         ctrl_row.addWidget(self.smart_rec_cb)
 
         self.watch_cb = QCheckBox("Smart Watch")
@@ -1242,7 +1359,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             "Watch for Smart Clicks and run their following normal clicks until the next Smart Click appears."
         )
         self.watch_cb.setChecked(True)
-        self.watch_cb.stateChanged.connect(lambda _s: self._refresh_table(self._selected_rows()))
+        self.watch_cb.stateChanged.connect(self._on_watch_cb_changed)
         ctrl_row.addWidget(self.watch_cb)
 
         ctrl_row.addStretch()
@@ -1409,6 +1526,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             )
 
     def _set_status(self, text: str):
+        self.session.status_text = text
         self.statusBar().showMessage(text)
 
     def _hide_hud_from_button(self):
@@ -1416,7 +1534,155 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         self.hud.hide()
 
     def _sync_hud(self, state: str, progress_text: str):
-        self.hud.update_status(state, self.window_combo.currentText(), progress_text)
+        self.session.hud_state = state
+        self.session.hud_progress = progress_text
+        running_cnt = sum(1 for s in self.sessions if s.is_playing)
+        prefix = f"[{running_cnt} running] " if running_cnt > 1 else ""
+        self.hud.update_status(state, self.window_combo.currentText(), prefix + progress_text)
+
+    # --- Parallel Window Session Tabs ---
+    def _on_window_changed(self, text: str):
+        if self._switching_session:
+            return
+        self.session.window_label = text
+        self._refresh_session_tabs()
+        if not self.session.is_playing and not self.is_recording:
+            self._sync_hud("IDLE", f"Actions: {len(self.actions)}")
+
+    def _on_watch_cb_changed(self, _state):
+        if not self._switching_session:
+            self.session.watch_mode = self.watch_cb.isChecked()
+        self._refresh_table(self._selected_rows())
+
+    def _tab_label_for(self, sess: WindowSession, idx: int) -> str:
+        dot = "● " if sess.is_playing else ""
+        if sess.window_label:
+            title = sess.window_label.split(" [HWND:")[0].strip()
+            if len(title) > 16:
+                title = title[:15] + "…"
+            return f"{dot}{title}"
+        return f"{dot}Window {idx + 1}"
+
+    def _refresh_session_tabs(self):
+        self.session_tabs.blockSignals(True)
+        for i, sess in enumerate(self.sessions):
+            if i < self.session_tabs.count():
+                self.session_tabs.setTabText(i, self._tab_label_for(sess, i))
+        self.session_tabs.setTabsClosable(len(self.sessions) > 1)
+        self.session_tabs.blockSignals(False)
+        running_cnt = sum(1 for s in self.sessions if s.is_playing)
+        self.stop_all_btn.setVisible(running_cnt >= 2)
+
+    def add_session(self):
+        if self.is_recording:
+            QMessageBox.information(self, "Recording", "Stop recording before adding a new window tab.")
+            return
+        self._next_session_id += 1
+        sess = WindowSession(self._next_session_id, f"Window {self._next_session_id}")
+        self.sessions.append(sess)
+        self.session_tabs.blockSignals(True)
+        new_idx = self.session_tabs.addTab(self._tab_label_for(sess, len(self.sessions) - 1))
+        self.session_tabs.setCurrentIndex(new_idx)
+        self.session_tabs.blockSignals(False)
+        self._switch_session(new_idx)
+        self._set_status(f"Added parallel window tab #{len(self.sessions)}.")
+
+    def _close_session(self, idx: int):
+        if len(self.sessions) <= 1 or idx < 0 or idx >= len(self.sessions):
+            return
+        if self.is_recording and idx == self.active_idx:
+            QMessageBox.information(self, "Recording", "Stop recording before closing this tab.")
+            return
+        sess = self.sessions[idx]
+        sess.stop_event.set()
+        sess.is_playing = False
+        self.sessions.pop(idx)
+        self.session_tabs.blockSignals(True)
+        self.session_tabs.removeTab(idx)
+        new_idx = min(self.active_idx, len(self.sessions) - 1)
+        self.active_idx = new_idx
+        self.session_tabs.setCurrentIndex(new_idx)
+        self.session_tabs.blockSignals(False)
+        self._load_active_session_to_ui()
+
+    def _switch_session(self, idx: int):
+        if idx < 0 or idx >= len(self.sessions):
+            return
+        if self.is_recording:
+            self.session_tabs.blockSignals(True)
+            self.session_tabs.setCurrentIndex(self.active_idx)
+            self.session_tabs.blockSignals(False)
+            return
+        self.active_idx = idx
+        self._load_active_session_to_ui()
+
+    def _load_active_session_to_ui(self):
+        self._switching_session = True
+        try:
+            sess = self.session
+            self.window_combo.blockSignals(True)
+            if sess.window_label and sess.window_label in self.windows_map:
+                self.window_combo.setCurrentText(sess.window_label)
+            elif self.window_combo.count() > 0:
+                sess.window_label = self.window_combo.currentText()
+            self.window_combo.blockSignals(False)
+
+            self.smart_rec_cb.setChecked(sess.smart_rec)
+            self.watch_cb.setChecked(sess.watch_mode)
+            self.play_btn.setText("Stop (F8)" if sess.is_playing else "Play (F8)")
+            self._refresh_table()
+            self._refresh_session_tabs()
+            self.statusBar().showMessage(sess.status_text)
+            state = "RUNNING" if sess.is_playing else sess.hud_state
+            self._sync_hud(state, sess.hud_progress)
+        finally:
+            self._switching_session = False
+
+    def stop_all_sessions(self):
+        for sess in self.sessions:
+            if sess.is_playing:
+                sess.stop_event.set()
+                sess.play_run_id += 1
+                sess.is_playing = False
+                sess.hud_state = "IDLE"
+                sess.hud_progress = f"Stopped | Actions: {len(sess.actions)}"
+                sess.status_text = "Playback stopped."
+        self.play_btn.setText("Play (F8)")
+        self._refresh_session_tabs()
+        self._set_status("Stopped all running window sessions.")
+        self._sync_hud("IDLE", f"Stopped | Actions: {len(self.actions)}")
+
+    def _on_session_status(self, session_id: int, text: str):
+        sess = self._find_session(session_id)
+        if not sess:
+            return
+        sess.status_text = text
+        if sess is self.session:
+            self.statusBar().showMessage(text)
+
+    def _on_session_hud(self, session_id: int, state: str, progress_text: str):
+        sess = self._find_session(session_id)
+        if not sess:
+            return
+        sess.hud_state = state
+        sess.hud_progress = progress_text
+        if sess is self.session:
+            self._sync_hud(state, progress_text)
+
+    def _on_session_playback_finished(self, session_id: int, run_id: int):
+        sess = self._find_session(session_id)
+        if not sess or run_id != sess.play_run_id:
+            return
+        sess.is_playing = False
+        sess.hud_state = "IDLE"
+        sess.hud_progress = f"Done | Actions: {len(sess.actions)}"
+        if "closed" not in sess.status_text.lower():
+            sess.status_text = "Playback complete."
+        self._refresh_session_tabs()
+        if sess is self.session:
+            self.play_btn.setText("Play (F8)")
+            self.statusBar().showMessage(sess.status_text)
+            self._sync_hud("IDLE", sess.hud_progress)
 
     def get_selected_hwnd(self) -> int | None:
         return self.windows_map.get(self.window_combo.currentText())
@@ -1433,26 +1699,32 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self.window_combo.addItem(label)
         if current in self.windows_map:
             self.window_combo.setCurrentText(current)
+        elif self.window_combo.count() > 0:
+            self.session.window_label = self.window_combo.currentText()
         self.window_combo.blockSignals(False)
+        self._refresh_session_tabs()
         self._set_status(f"Found {len(windows)} open windows.")
-        self._sync_hud("IDLE", f"Actions: {len(self.actions)}")
+        if not self.is_playing:
+            self._sync_hud("IDLE", f"Actions: {len(self.actions)}")
 
     def _refresh_table(self, select_rows: list[int] | None = None):
         self._updating_table = True
         try:
             self.table.setRowCount(len(self.actions))
             watch_on = self.watch_cb.isChecked() and any(
-                a["type"] == "Smart Click" for a in self.actions
+                a["type"] == "Smart Click" and a.get("enabled", True) for a in self.actions
             )
             loop_normals = self.settings.get("repeat_normal_after_smart", True)
             seen_smart = False
             bold_font = QFont()
             bold_font.setBold(True)
+            disabled_color = QColor("#64748b")
 
             for row, act in enumerate(self.actions):
                 atype = act["type"]
+                enabled = bool(act.get("enabled", True))
                 is_smart = atype == "Smart Click"
-                if is_smart:
+                if is_smart and enabled:
                     seen_smart = True
 
                 if atype == "Key Press":
@@ -1460,6 +1732,10 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 elif is_smart:
                     label = act.get("target_prompt", "").strip() or f"Button #{row + 1}"
                     target_str = f"'{label}' @ ({act['x']}, {act['y']})"
+                    cond = act.get("condition")
+                    if isinstance(cond, dict) and cond.get("template"):
+                        tag = "unless" if cond.get("mode") == "not_visible" else "if"
+                        target_str += f"  [{tag}: '{cond.get('label', 'guard')}']"
                 elif atype == "LLM Click":
                     target_str = f"Legacy LLM: {act.get('target_prompt', '')}"
                 else:
@@ -1471,12 +1747,18 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                     type_label = f"  ↳ {atype}{suffix}" if seen_smart else f"{atype}{suffix}"
 
                 idx_item = QTableWidgetItem(str(row + 1))
-                idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                idx_item.setFlags(
+                    (idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                idx_item.setCheckState(
+                    Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked
+                )
                 idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
                 type_item = QTableWidgetItem(type_label)
                 type_item.setFlags(type_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                if is_smart:
+                if is_smart and enabled:
                     type_item.setFont(bold_font)
                     type_item.setForeground(QColor("#16a34a"))
 
@@ -1485,6 +1767,10 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
                 delay_item = QTableWidgetItem(str(act.get("delay_ms", 100)))
                 delay_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                if not enabled:
+                    for it in (idx_item, type_item, target_item, delay_item):
+                        it.setForeground(disabled_color)
 
                 self.table.setItem(row, 0, idx_item)
                 self.table.setItem(row, 1, type_item)
@@ -1557,6 +1843,13 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         act = self.actions[row]
         text = item.text().strip()
 
+        if col == 0:
+            act["enabled"] = item.checkState() == Qt.CheckState.Checked
+            self._refresh_table([row])
+            state_lbl = "enabled" if act["enabled"] else "disabled"
+            self._set_status(f"Row #{row + 1} {state_lbl}.")
+            return
+
         if col == 2:
             if act["type"] == "Key Press":
                 cleaned = re.sub(r"^Key:\s*", "", text, flags=re.IGNORECASE).strip()
@@ -1564,8 +1857,9 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                     act["key"] = cleaned.upper()
                     self._set_status(f"Updated row #{row + 1} key to {act['key']}.")
             elif act["type"] == "Smart Click":
-                # Allow editing label (e.g. 'Confirm' or plain text) and/or coordinates
-                m = re.match(r"^'?([^'@]+?)'?\s*(?:@\s*\((-?\d+)\s*,\s*(-?\d+)\))?$", text)
+                # Strip condition badge if present before parsing label/coords
+                base_text = re.sub(r"\s*\[(?:unless|if):[^\]]*\]\s*$", "", text).strip()
+                m = re.match(r"^'?([^'@]+?)'?\s*(?:@\s*\((-?\d+)\s*,\s*(-?\d+)\))?$", base_text)
                 if m:
                     new_label = m.group(1).strip()
                     if new_label:
@@ -1599,11 +1893,23 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 )
             self._refresh_table([row])
 
-    # --- Copy / Paste / Duplicate / Context Menu ---
+    # --- Copy / Paste / Duplicate / Conditions / Context Menu ---
     def _show_table_context_menu(self, pos):
         menu = QMenu(self)
-        has_sel = len(self._selected_rows()) > 0
+        sel_rows = self._selected_rows()
+        has_sel = len(sel_rows) > 0
         has_clip = bool(self._get_clipboard_actions())
+        single_smart = (
+            len(sel_rows) == 1
+            and 0 <= sel_rows[0] < len(self.actions)
+            and self.actions[sel_rows[0]]["type"] == "Smart Click"
+        )
+
+        toggle_en_act = menu.addAction("Enable / Disable")
+        toggle_en_act.setEnabled(has_sel)
+        toggle_en_act.triggered.connect(self.toggle_enabled_selected)
+
+        menu.addSeparator()
 
         dup_act = menu.addAction("Duplicate\tCtrl+D")
         dup_act.setEnabled(has_sel)
@@ -1629,6 +1935,22 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
         menu.addSeparator()
 
+        cond_not_act = menu.addAction("Condition: Only if NOT visible…")
+        cond_not_act.setEnabled(single_smart)
+        cond_not_act.triggered.connect(lambda: self.set_condition_selected("not_visible"))
+
+        cond_vis_act = menu.addAction("Condition: Only if IS visible…")
+        cond_vis_act.setEnabled(single_smart)
+        cond_vis_act.triggered.connect(lambda: self.set_condition_selected("visible"))
+
+        clear_cond_act = menu.addAction("Clear Condition")
+        clear_cond_act.setEnabled(
+            single_smart and bool(self.actions[sel_rows[0]].get("condition"))
+        )
+        clear_cond_act.triggered.connect(self.clear_condition_selected)
+
+        menu.addSeparator()
+
         up_act = menu.addAction("Move Up")
         up_act.setEnabled(has_sel)
         up_act.triggered.connect(lambda: self.move_selected(-1))
@@ -1642,6 +1964,88 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         del_act.triggered.connect(self.delete_selected)
 
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def toggle_enabled_selected(self):
+        rows = self._selected_rows()
+        if not rows:
+            return
+        any_enabled = any(self.actions[r].get("enabled", True) for r in rows)
+        new_state = not any_enabled
+        for r in rows:
+            self.actions[r]["enabled"] = new_state
+        self._refresh_table(rows)
+        self._set_status(f"{'Enabled' if new_state else 'Disabled'} {len(rows)} action(s).")
+
+    def set_condition_selected(self, mode: str):
+        rows = self._selected_rows()
+        if len(rows) != 1:
+            return
+        row = rows[0]
+        act = self.actions[row]
+        if act["type"] != "Smart Click":
+            return
+
+        options = ["Capture from current X, Y in target window"]
+        smart_refs: list[tuple[int, dict]] = []
+        for idx, other in enumerate(self.actions):
+            if idx != row and other["type"] == "Smart Click" and other.get("template") and other.get("region"):
+                lbl = other.get("target_prompt") or f"Button #{idx + 1}"
+                options.append(f"Row #{idx + 1}: '{lbl}'")
+                smart_refs.append((idx, other))
+
+        title = "Condition: Only if NOT visible" if mode == "not_visible" else "Condition: Only if IS visible"
+        choice, ok = QInputDialog.getItem(
+            self, title, "Choose the guard element to check:", options, 0, False
+        )
+        if not ok or not choice:
+            return
+
+        opt_idx = options.index(choice)
+        if opt_idx == 0:
+            hwnd = self.get_selected_hwnd()
+            if not hwnd or not Win32Backend.is_valid_window(hwnd):
+                QMessageBox.warning(self, "No Window", "Select a valid target window first.")
+                return
+            try:
+                gx, gy = int(self.x_edit.text()), int(self.y_edit.text())
+            except ValueError:
+                QMessageBox.warning(self, "Invalid Coords", "Pick or enter valid X, Y coordinates first.")
+                return
+            fields = make_smart_fields(Win32Backend.capture_window_image(hwnd), gx, gy)
+            if not fields:
+                QMessageBox.warning(self, "Capture Failed", "Could not capture the target window.")
+                return
+            lbl, ok_lbl = QInputDialog.getText(self, "Guard Label", "Short label for this guard:", text="Guard")
+            if not ok_lbl:
+                return
+            act["condition"] = {
+                "mode": mode,
+                "label": lbl.strip() or "Guard",
+                "region": fields["region"],
+                "template": fields["template"],
+                "rec_size": fields.get("rec_size"),
+            }
+        else:
+            _ref_idx, ref = smart_refs[opt_idx - 1]
+            act["condition"] = {
+                "mode": mode,
+                "label": ref.get("target_prompt") or f"Row #{_ref_idx + 1}",
+                "region": copy.deepcopy(ref["region"]),
+                "template": ref["template"],
+                "rec_size": copy.deepcopy(ref.get("rec_size")),
+            }
+        self._refresh_table([row])
+        tag = "unless" if mode == "not_visible" else "if"
+        self._set_status(f"Set condition on row #{row + 1}: {tag} '{act['condition']['label']}'.")
+
+    def clear_condition_selected(self):
+        rows = self._selected_rows()
+        if not rows:
+            return
+        for r in rows:
+            self.actions[r].pop("condition", None)
+        self._refresh_table(rows)
+        self._set_status(f"Cleared condition on {len(rows)} row(s).")
 
     def copy_selected(self):
         rows = self._selected_rows()
@@ -1808,7 +2212,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         self.actions = copy.deepcopy(payload.get("actions", []))
         if isinstance(payload.get("settings"), dict):
             self.settings.update(payload["settings"])
-        self._last_autosave_sig = self._actions_signature()
+        self.session.last_autosave_sig = self._actions_signature()
         self._refresh_table()
         self._set_status(f"Loaded {len(self.actions)} actions {source}")
         self._sync_hud("IDLE", f"Loaded {len(self.actions)} actions")
@@ -1818,11 +2222,11 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         if not self.actions:
             return
         sig = self._actions_signature()
-        if sig == getattr(self, "_last_autosave_sig", None):
+        if sig == self.session.last_autosave_sig:
             return
         try:
             path = RunStore.create(self._build_payload(), official=False)
-            self._last_autosave_sig = sig
+            self.session.last_autosave_sig = sig
             self._set_status(f"Auto-saved {reason} -> autosaves/{path.name}")
         except Exception as exc:
             self._set_status(f"Auto-save failed: {exc}")
@@ -1843,7 +2247,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             return
         with open(path, "w", encoding="utf-8") as f:
             json.dump(self._build_payload(), f, indent=2)
-        self._last_autosave_sig = self._actions_signature()
+        self.session.last_autosave_sig = self._actions_signature()
         self._set_status(f"Saved {len(self.actions)} actions to {path}")
 
     def load_script(self):
@@ -2030,50 +2434,60 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         self._refresh_table()
         self._sync_hud("RECORDING", f"Recorded: {len(self.actions)} actions")
 
-    # --- Background Playback (F8) ---
+    # --- Background Playback (F8) — Per-Session Parallel Execution ---
     def toggle_playback(self):
         if not IS_WINDOWS:
             QMessageBox.information(self, "Windows Only", "Background playback requires Windows.")
             return
         if self.is_recording:
             return
-        if self.is_playing:
-            self.stop_event.set()
-            self._play_run_id += 1
-            self.is_playing = False
+        sess = self.session
+        if sess.is_playing:
+            sess.stop_event.set()
+            sess.play_run_id += 1
+            sess.is_playing = False
             self.play_btn.setText("Play (F8)")
+            self._refresh_session_tabs()
             self._set_status("Playback stopped.")
-            self._sync_hud("IDLE", f"Stopped | Actions: {len(self.actions)}")
+            self._sync_hud("IDLE", f"Stopped | Actions: {len(sess.actions)}")
             return
 
         hwnd = self.get_selected_hwnd()
         if not hwnd or not Win32Backend.is_valid_window(hwnd):
             QMessageBox.warning(self, "No Window", "Please select a valid target window first.")
             return
-        if not self.actions:
-            QMessageBox.information(self, "Empty Script", "Add or record at least one action first.")
+        if not any(a.get("enabled", True) for a in sess.actions):
+            QMessageBox.information(self, "No Active Actions", "Add or enable at least one action first.")
             return
 
-        repeat_count = max(0, int(self.settings.get("repeat", 0)))
-        speed = float(str(self.settings.get("speed", "1.0x")).rstrip("x"))
-        resolve_child = bool(self.settings.get("resolve_child", True))
+        repeat_count = max(0, int(self.settings.get("repeat", DEFAULT_REPEAT)))
+        speed = float(str(self.settings.get("speed", DEFAULT_SPEED)).rstrip("x"))
+        resolve_child = bool(self.settings.get("resolve_child", RESOLVE_CHILD_CONTROLS))
         threshold = float(self.settings.get("match_threshold", MATCH_THRESHOLD))
-        repeat_normal_after_smart = bool(self.settings.get("repeat_normal_after_smart", True))
+        repeat_normal_after_smart = bool(
+            self.settings.get("repeat_normal_after_smart", REPEAT_NORMAL_AFTER_SMART)
+        )
 
         run_stop = threading.Event()
-        self.stop_event = run_stop
+        sess.stop_event = run_stop
         self.autosave("at run start")
-        self._play_run_id += 1
-        run_id = self._play_run_id
-        self.is_playing = True
+        sess.play_run_id += 1
+        run_id = sess.play_run_id
+        session_id = sess.session_id
+        sess.is_playing = True
         self.play_btn.setText("Stop (F8)")
-        self._sync_hud("RUNNING", f"Starting... | Actions: {len(self.actions)}")
-        if self.watch_cb.isChecked() and any(a["type"] == "Smart Click" for a in self.actions):
+        self._refresh_session_tabs()
+        self._sync_hud("RUNNING", f"Starting... | Actions: {len(sess.actions)}")
+        has_enabled_smart = any(
+            a["type"] == "Smart Click" and a.get("enabled", True) for a in sess.actions
+        )
+        if sess.watch_mode and has_enabled_smart:
             threading.Thread(
                 target=self._watch_loop,
                 args=(
+                    session_id,
                     hwnd,
-                    copy.deepcopy(self.actions),
+                    copy.deepcopy(sess.actions),
                     speed,
                     resolve_child,
                     threshold,
@@ -2087,8 +2501,9 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         threading.Thread(
             target=self._playback_loop,
             args=(
+                session_id,
                 hwnd,
-                copy.deepcopy(self.actions),
+                copy.deepcopy(sess.actions),
                 repeat_count,
                 speed,
                 resolve_child,
@@ -2101,6 +2516,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
     def _playback_loop(
         self,
+        session_id: int,
         hwnd: int,
         actions: list[dict],
         repeat_count: int,
@@ -2110,27 +2526,30 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         run_id: int,
         run_stop: threading.Event,
     ):
+        enabled_actions = [a for a in actions if a.get("enabled", True)]
         iteration = 0
-        total_actions = len(actions)
-        while not run_stop.is_set():
+        total_actions = len(enabled_actions)
+        while not run_stop.is_set() and total_actions > 0:
             if repeat_count > 0 and iteration >= repeat_count:
                 break
             iteration += 1
             loop_label = f"{iteration}/{repeat_count}" if repeat_count > 0 else f"{iteration}/∞"
-            self.signals.status_changed.emit(
-                f"Running in background (Loop {loop_label}) — your mouse is free!"
+            self.signals.session_status_changed.emit(
+                session_id, f"Running in background (Loop {loop_label}) — your mouse is free!"
             )
 
-            for idx, act in enumerate(actions, start=1):
+            for idx, act in enumerate(enabled_actions, start=1):
                 if run_stop.is_set():
                     break
                 if not Win32Backend.is_valid_window(hwnd):
-                    self.signals.status_changed.emit("Target window closed. Playback stopped.")
+                    self.signals.session_status_changed.emit(
+                        session_id, "Target window closed. Playback stopped."
+                    )
                     run_stop.set()
                     break
 
-                self.signals.hud_changed.emit(
-                    "RUNNING", f"Loop: {loop_label} | Step: {idx}/{total_actions}"
+                self.signals.session_hud_changed.emit(
+                    session_id, "RUNNING", f"Loop: {loop_label} | Step: {idx}/{total_actions}"
                 )
 
                 atype = act["type"]
@@ -2138,43 +2557,65 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                     self._run_simple_action(hwnd, act, resolve_child)
                 elif atype == "Smart Click":
                     if not act.get("template") or not act.get("region"):
-                        self.signals.status_changed.emit("Smart Click missing region/template.")
+                        self.signals.session_status_changed.emit(
+                            session_id, "Smart Click missing region/template."
+                        )
                     else:
                         img = Win32Backend.capture_window_image(hwnd)
-                        res = locate_in_region(img, act["region"], act["template"], threshold=threshold)
-                        if res.get("found"):
-                            Win32Backend.send_click(
-                                hwnd, res["x"], res["y"], "left", False, resolve_child
-                            )
-                            self.signals.status_changed.emit(
-                                f"Smart click at ({res['x']}, {res['y']}) — {res.get('reason', '')}"
+                        if not self._check_condition(img, act, threshold):
+                            self.signals.session_status_changed.emit(
+                                session_id, f"Smart click step {idx} blocked by condition"
                             )
                         else:
-                            self.signals.status_changed.emit(
-                                f"Smart click skipped step {idx} ({res.get('reason', 'not visible')})"
+                            res = locate_in_region(
+                                img,
+                                act["region"],
+                                act["template"],
+                                threshold=threshold,
+                                rec_size=act.get("rec_size"),
                             )
+                            if res.get("found"):
+                                Win32Backend.send_click(
+                                    hwnd, res["x"], res["y"], "left", False, resolve_child
+                                )
+                                self.signals.session_status_changed.emit(
+                                    session_id,
+                                    f"Smart click at ({res['x']}, {res['y']}) — {res.get('reason', '')}",
+                                )
+                            else:
+                                self.signals.session_status_changed.emit(
+                                    session_id,
+                                    f"Smart click skipped step {idx} ({res.get('reason', 'not visible')})",
+                                )
 
                 delay_sec = max(0.005, (act.get("delay_ms", 100) / 1000.0) / speed)
                 self._interruptible_sleep(delay_sec, run_stop)
 
-        if run_id == self._play_run_id:
-            self.is_playing = False
-        self.signals.playback_finished.emit(run_id)
+        self.signals.session_playback_finished.emit(session_id, run_id)
 
-    # --- Smart + Normal Rule Builder & Watch Loop ---
+    # --- Smart + Normal Rule Builder, Conditions & Watch Loop ---
     @staticmethod
     def build_rules(actions: list[dict]) -> tuple[list[dict], list[dict]]:
         """
-        Group actions into:
-        - leading_normals: normal actions placed before the first Smart Click
-        - rules: list of {"trigger": smart_act, "then": [normal_acts_until_next_smart], "cooldown": float}
+        Group enabled actions into:
+        - leading_normals: enabled normal actions placed before the first Smart Click
+        - rules: list of {"trigger": smart_act, "then": [enabled_normal_acts], "cooldown": float}
+        Disabled Smart Clicks skip their entire rule (including their following normal actions).
         """
         leading_normals: list[dict] = []
         rules: list[dict] = []
+        skip_disabled_rule = False
         for act in actions:
+            is_enabled = bool(act.get("enabled", True))
             if act["type"] == "Smart Click" and act.get("template") and act.get("region"):
-                rules.append({"trigger": act, "then": [], "cooldown": 0.0})
+                if is_enabled:
+                    rules.append({"trigger": act, "then": [], "cooldown": 0.0})
+                    skip_disabled_rule = False
+                else:
+                    skip_disabled_rule = True
             elif act["type"] in ("Left Click", "Right Click", "Double Click", "Middle Click", "Key Press"):
+                if not is_enabled or skip_disabled_rule:
+                    continue
                 if rules:
                     rules[-1]["then"].append(act)
                 else:
@@ -2185,7 +2626,30 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         return leading_normals, rules
 
     @staticmethod
+    def _check_condition(img, act: dict, threshold: float) -> bool:
+        """Evaluate optional 'unless' (not_visible) / 'if' (visible) guard condition on a Smart Click."""
+        cond = act.get("condition")
+        if not isinstance(cond, dict) or not cond.get("template") or not cond.get("region"):
+            return True
+        if img is None:
+            return False
+        res = locate_in_region(
+            img,
+            cond["region"],
+            cond["template"],
+            threshold=threshold,
+            rec_size=cond.get("rec_size"),
+        )
+        mode = cond.get("mode", "not_visible")
+        if mode == "not_visible":
+            return not bool(res.get("found"))
+        if mode == "visible":
+            return bool(res.get("found"))
+        return True
+
+    @classmethod
     def _find_matching_rule(
+        cls,
         img,
         rules: list[dict],
         last_fire: list[float],
@@ -2194,7 +2658,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         skip_idx: int | None = None,
         prefer_start: int = 0,
     ) -> tuple[int | None, dict | None, float]:
-        """Scan rules starting from prefer_start; returns (rule_idx, match_res, best_score)."""
+        """Scan rules in priority order starting from prefer_start; returns (rule_idx, match_res, best_score)."""
         n = len(rules)
         if n == 0 or img is None:
             return None, None, 0.0
@@ -2206,14 +2670,23 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             if now - last_fire[i] < rules[i]["cooldown"]:
                 continue
             trig = rules[i]["trigger"]
-            res = locate_in_region(img, trig["region"], trig["template"], threshold=threshold)
+            res = locate_in_region(
+                img,
+                trig["region"],
+                trig["template"],
+                threshold=threshold,
+                rec_size=trig.get("rec_size"),
+            )
             best_score = max(best_score, float(res.get("score", 0.0)))
             if res.get("found"):
+                if not cls._check_condition(img, trig, threshold):
+                    continue
                 return i, res, best_score
         return None, None, best_score
 
     def _watch_loop(
         self,
+        session_id: int,
         hwnd: int,
         actions: list[dict],
         speed: float,
@@ -2225,9 +2698,7 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
     ):
         leading_normals, rules = self.build_rules(actions)
         if not rules:
-            if run_id == self._play_run_id:
-                self.is_playing = False
-            self.signals.playback_finished.emit(run_id)
+            self.signals.session_playback_finished.emit(session_id, run_id)
             return
 
         last_fire = [0.0] * len(rules)
@@ -2238,9 +2709,9 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
         last_diag = 0.0
         last_scan = 0.0
 
-        self.signals.hud_changed.emit("RUNNING", f"Watching {len(rules)} Smart rule(s)")
-        self.signals.status_changed.emit(
-            f"Smart Watch: {len(rules)} Smart trigger(s) active — press F8 to stop."
+        self.signals.session_hud_changed.emit(session_id, "RUNNING", f"Watching {len(rules)} Smart rule(s)")
+        self.signals.session_status_changed.emit(
+            session_id, f"Smart Watch: {len(rules)} Smart trigger(s) active — press F8 to stop."
         )
 
         def fire_rule(rule_i: int, match_res: dict):
@@ -2250,12 +2721,14 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             last_fire[rule_i] = time.monotonic()
             fired += 1
             label = trig.get("target_prompt") or f"Smart #{rule_i + 1}"
-            self.signals.hud_changed.emit("RUNNING", f"{label} fired | total {fired}")
-            self.signals.status_changed.emit(
-                f"Smart #{rule_i + 1} '{label}' clicked ({match_res['x']}, {match_res['y']}) [{match_res.get('reason', '')}]"
+            self.signals.session_hud_changed.emit(session_id, "RUNNING", f"{label} fired | total {fired}")
+            self.signals.session_status_changed.emit(
+                session_id,
+                f"Smart #{rule_i + 1} '{label}' clicked ({match_res['x']}, {match_res['y']}) [{match_res.get('reason', '')}]",
             )
             self._interruptible_sleep(
-                max(0.005, trig.get("delay_ms", 100) / 1000.0 / speed), run_stop
+                max(0.005, trig.get("delay_ms", SMART_CLICK_DEFAULT_DELAY_MS) / 1000.0 / speed),
+                run_stop,
             )
             if run_stop.is_set():
                 return
@@ -2283,7 +2756,9 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
 
         while not run_stop.is_set():
             if not Win32Backend.is_valid_window(hwnd):
-                self.signals.status_changed.emit("Target window closed. Watch stopped.")
+                self.signals.session_status_changed.emit(
+                    session_id, "Target window closed. Watch stopped."
+                )
                 break
 
             now = time.monotonic()
@@ -2310,9 +2785,12 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                 src_lbl = f"after Smart #{active_rule_idx + 1}" if active_rule_idx is not None else "before Smart #1"
                 if now - last_diag >= 1.2 and not run_stop.is_set():
                     last_diag = now
-                    self.signals.hud_changed.emit("RUNNING", f"Normal loop ({src_lbl}) | {fired}")
-                    self.signals.status_changed.emit(
-                        f"Looping normal clicks ({src_lbl}), waiting for next Smart Click — best: {best_score:.2f}"
+                    self.signals.session_hud_changed.emit(
+                        session_id, "RUNNING", f"Normal loop ({src_lbl}) | {fired}"
+                    )
+                    self.signals.session_status_changed.emit(
+                        session_id,
+                        f"Looping normal clicks ({src_lbl}), waiting for next Smart Click — best: {best_score:.2f}",
                     )
 
                 delay_sec = max(0.02, (act.get("delay_ms", 100) / 1000.0) / speed)
@@ -2346,17 +2824,18 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
                         continue
                     if now - last_diag >= 1.5 and not run_stop.is_set():
                         last_diag = now
-                        self.signals.status_changed.emit(
-                            f"Smart Watch ({len(rules)} rule(s), fired {fired}) — best match: {best_score:.2f} (F8 to stop)"
+                        self.signals.session_status_changed.emit(
+                            session_id,
+                            f"Smart Watch ({len(rules)} rule(s), fired {fired}) — best match: {best_score:.2f} (F8 to stop)",
                         )
                 elif now - last_diag >= 1.5 and not run_stop.is_set():
                     last_diag = now
-                    self.signals.status_changed.emit("Smart Watch: window capture failed (minimized?).")
+                    self.signals.session_status_changed.emit(
+                        session_id, "Smart Watch: window capture failed (minimized?)."
+                    )
                 self._interruptible_sleep(SMART_WATCH_POLL_SEC, run_stop)
 
-        if run_id == self._play_run_id:
-            self.is_playing = False
-        self.signals.playback_finished.emit(run_id)
+        self.signals.session_playback_finished.emit(session_id, run_id)
 
     def _run_simple_action(self, hwnd: int, act: dict, resolve_child: bool):
         t = act["type"]
@@ -2369,19 +2848,10 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             Win32Backend.send_key(hwnd, act["key"])
 
     def _interruptible_sleep(self, duration: float, stop_ev: threading.Event | None = None):
-        ev = stop_ev or self.stop_event
+        ev = stop_ev or self.session.stop_event
         end = time.monotonic() + duration
         while not ev.is_set() and time.monotonic() < end:
             time.sleep(min(0.03, max(0.0, end - time.monotonic())))
-
-    def _on_playback_finished(self, run_id: int):
-        if run_id != self._play_run_id:
-            return
-        self.is_playing = False
-        self.play_btn.setText("Play (F8)")
-        if "closed" not in self.statusBar().currentMessage().lower():
-            self._set_status("Playback complete.")
-        self._sync_hud("IDLE", f"Done | Actions: {len(self.actions)}")
 
     # --- Global Hotkey Listener (F6 / F8 / F9) ---
     def _start_hotkey_listener(self):
@@ -2406,7 +2876,8 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             self.toggle_recording()
 
     def closeEvent(self, event):
-        self.stop_event.set()
+        for sess in self.sessions:
+            sess.stop_event.set()
         self.record_stop_event.set()
         self.hotkey_stop_event.set()
         self.hud.close()
