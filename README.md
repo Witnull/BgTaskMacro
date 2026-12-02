@@ -2,7 +2,7 @@
 
 # Background Task Automator
 
-**Lightweight, window-bound macro recorder and visual Smart Auto-Clicker for Windows — powered by pure OpenCV (no LLM required).**
+**Lightweight, window-bound macro recorder and visual Smart Auto-Clicker for Windows — powered by pure OpenCV.**
 
 Records what you do, detects buttons visually in milliseconds, and keeps clicking in the background without taking over your mouse.
 
@@ -29,7 +29,6 @@ This tool takes a different approach:
 | Replays blindly at fixed coordinates | **Smart Click** only fires when the recorded button is actually visible in its region |
 | Breaks when the background changes (games, video) | Matches on button core, RGB color, and Sobel edge strokes — not surrounding pixels |
 | Fires on dimmed or covered buttons (modals, overlays) | Built-in **dim / overlay rejection** checks local brightness and contrast |
-| Heavy GPU/LLM overhead | **Pure OpenCV** — instant startup, millisecond matching, zero LLM or API required |
 | Rigid one-shot playback | **Smart + Normal chaining**: repeat normal clicks infinitely after a Smart Click until the next Smart Click appears |
 
 Everything runs **100% locally** with zero cloud APIs and zero external model servers.
@@ -40,7 +39,6 @@ Everything runs **100% locally** with zero cloud APIs and zero external model se
 
 - **Background execution.** Win32 `PostMessageW` input targeted at a specific window handle (HWND), with optional child-control resolution.
 - **TinyTask-style recording (`F9`).** Captures clicks and keys inside the chosen window with original timing. Left clicks store a small button crop and watch region; flat/blank areas automatically convert to normal `Left Click`s.
-- **No-LLM Smart Clicks (multi-scale).** Pure OpenCV visual matching (grayscale, inner-core + Sobel edge, RGB + edge, stroke matching) with dim/overlay rejection and automatic scaling for resized windows.
 - **Smart + Normal click chaining (`Smart → Normal (loop) → Smart → repeat`).** Combine Smart Clicks and normal clicks freely: when a Smart Click fires, any normal clicks/keys placed after it loop continuously until another Smart Click appears, which resets the loop and clicks the new trigger.
 - **Per-rule enable/disable, priority & conditions.** Toggle any row on/off via its checkbox, drag-and-drop rows to set priority, and right-click any Smart Click to attach `unless` (only if NOT visible) or `if` (only if IS visible) guard conditions.
 - **Parallel windows run.** Click `+` in the top tab bar to bind and run multiple windows simultaneously in the background, with a `Stop All` control when 2+ sessions are active.
