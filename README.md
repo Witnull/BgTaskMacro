@@ -11,6 +11,8 @@ Records what you do, detects buttons visually in milliseconds, and keeps clickin
 ![UI](https://img.shields.io/badge/UI-PyQt6-41CD52)
 ![Vision](https://img.shields.io/badge/vision-OpenCV-5C3EE8)
 
+<img src="assets/UI.png" alt="Background Task Automator main window" width="860"/>
+
 </div>
 
 ---
