@@ -27,7 +27,12 @@ import threading
 import time
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent
+# When bundled as a standalone PyInstaller --onefile exe, __file__ points to a
+# temporary _MEI folder that is deleted on exit. Use the exe's folder instead.
+if getattr(sys, "frozen", False):
+    ROOT_DIR = Path(sys.executable).resolve().parent
+else:
+    ROOT_DIR = Path(__file__).resolve().parent
 
 # =============================================================================
 # Easy Configuration Constants
@@ -2848,10 +2853,10 @@ class BackgroundTaskAutomatorWindow(QMainWindow):
             Win32Backend.send_key(hwnd, act["key"])
 
     def _interruptible_sleep(self, duration: float, stop_ev: threading.Event | None = None):
+        if duration <= 0:
+            return
         ev = stop_ev or self.session.stop_event
-        end = time.monotonic() + duration
-        while not ev.is_set() and time.monotonic() < end:
-            time.sleep(min(0.03, max(0.0, end - time.monotonic())))
+        ev.wait(timeout=duration)
 
     # --- Global Hotkey Listener (F6 / F8 / F9) ---
     def _start_hotkey_listener(self):

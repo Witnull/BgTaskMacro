@@ -6,3 +6,6 @@ exe/
 autosaves/
 *.tmp
 .env
+build/
+dist/
+*.spec
